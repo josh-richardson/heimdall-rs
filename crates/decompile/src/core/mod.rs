@@ -31,7 +31,10 @@ use heimdall_vm::{
     core::vm::VM,
     ext::selectors::{find_function_selectors, resolve_selectors},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use crate::{
     core::{
@@ -60,6 +63,8 @@ pub struct DecompileResult {
     pub abi: JsonAbi,
     /// The extended ABI with selector and signature information
     pub abi_with_details: serde_json::Value,
+    /// Per-function differential verification coverage, keyed by selector.
+    pub verification: BTreeMap<String, verify::VerifyReport>,
 }
 
 /// Decompiles EVM bytecode into higher-level Solidity-like code
@@ -415,18 +420,20 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
         ))
         .collect::<HashMap<_, _>>();
 
-    if analyzer_type == AnalyzerType::Solidity {
-        let canonical = canonical::CanonicalAnalysis::new(&contract_bytecode, hardfork);
-        for function in &mut analyzed_functions {
-            if let Some(pc) = entries
-                .get(&function.selector)
-                .and_then(|pc| usize::try_from(*pc).ok())
-                .or_else(|| function.fallback.then_some(0))
-            {
-                canonical.recover_function(function, pc);
-            }
+    let canonical = canonical::CanonicalAnalysis::new(&contract_bytecode, hardfork);
+    for function in &mut analyzed_functions {
+        if let Some(pc) = entries
+            .get(&function.selector)
+            .and_then(|pc| usize::try_from(*pc).ok())
+            .or_else(|| function.fallback.then_some(0))
+        {
+            canonical.recover_function(function, pc);
         }
     }
+    let verification = analyzed_functions
+        .iter()
+        .map(|function| (function.selector.clone(), function.verification.clone()))
+        .collect();
 
     // construct the abi for the given analyzed functions
     let mut abi = build_abi(&analyzed_functions, &all_resolved_errors, &all_resolved_events)?;
@@ -450,13 +457,32 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
 
     debug!("decompilation took {:?}", start_time.elapsed());
 
-    Ok(DecompileResult { source, abi, abi_with_details })
+    Ok(DecompileResult { source, abi, abi_with_details, verification })
 }
 
 #[cfg(test)]
 mod tests {
     use super::decompile;
     use crate::{DecompilerArgsBuilder, HardFork};
+
+    #[tokio::test]
+    async fn reports_repeatable_verification_for_lifted_blocks() {
+        // Store calldata[4] + 7 to slot 0.
+        let args = DecompilerArgsBuilder::new()
+            .target("60043560070160005500".to_owned())
+            .hardfork(HardFork::Latest)
+            .skip_resolving(true)
+            .include_solidity(true)
+            .build()
+            .unwrap();
+        let first = decompile(args.clone()).await.unwrap();
+        let second = decompile(args).await.unwrap();
+        let report = &first.verification["00000000"];
+        assert_eq!(report.verified_blocks, 1);
+        assert!(report.mismatches.is_empty());
+        assert_eq!(report.inconclusive, 0);
+        assert_eq!(first.verification, second.verification);
+    }
 
     #[tokio::test]
     async fn decompiles_blob_and_block_environment_arithmetic() {

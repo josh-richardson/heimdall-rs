@@ -13,6 +13,7 @@ use crate::core::{
     analyze::AnalyzerType,
     ir::{RenderTarget, Statement},
     types::SolidityType,
+    verify::VerifyReport,
 };
 
 /// The [`AnalyzedFunction`] struct represents a function that has been analyzed by the decompiler.
@@ -57,6 +58,12 @@ pub(crate) struct AnalyzedFunction {
 
     /// symbolic execution truncations observed while analyzing this function
     pub truncations: Vec<TraceTruncation>,
+
+    /// Differential verification outcomes for the reachable contextual blocks.
+    pub verification: VerifyReport,
+
+    /// Whether a low-level listing replaced the recovered high-level body.
+    pub assembly_fallback: bool,
 
     /// modifiers
     pub pure: bool,
@@ -134,6 +141,8 @@ impl AnalyzedFunction {
             resolved_function: None,
             notices: Vec::new(),
             truncations: Vec::new(),
+            verification: VerifyReport::default(),
+            assembly_fallback: false,
             pure: true,
             view: true,
             payable: true,

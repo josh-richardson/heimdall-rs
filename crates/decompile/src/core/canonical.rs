@@ -21,6 +21,7 @@ use heimdall_vm::{
 use super::{
     analyze::AnalyzerType,
     ir::{Expr, Statement},
+    verify::{verify_block, VerifyMismatch, VerifyOutcome},
 };
 use crate::interfaces::AnalyzedFunction;
 
@@ -34,6 +35,7 @@ const MAX_RENDER_DEPTH: usize = 128;
 
 pub(crate) struct CanonicalAnalysis {
     program: Program,
+    hardfork: HardFork,
     cfg: ContextualCfg,
     flow: ContextualControlFlow,
     ssa: ContextualSsa,
@@ -51,28 +53,72 @@ impl CanonicalAnalysis {
         );
         let flow = analyze_contextual_control_flow(&cfg);
         let ssa = build_contextual_ssa(&program, &cfg);
-        Self { program, cfg, flow, ssa }
+        Self { program, hardfork, cfg, flow, ssa }
     }
 
     pub(crate) fn recover_function(&self, function: &mut AnalyzedFunction, entry_pc: usize) {
         let Some(entry) = self.program.block_at(entry_pc) else {
+            function.verification.inconclusive += 1;
             report(function, [(entry_pc, "invalid canonical selector entry".to_owned())]);
             return;
         };
         let mut entries = self.cfg.entry_states.keys().filter(|point| point.block == entry.id);
         let Some(root) = entries.next() else {
+            function.verification.inconclusive += 1;
             report(function, [(entry_pc, "unreached canonical selector entry".to_owned())]);
             return;
         };
         if entries.next().is_some() {
+            function.verification.inconclusive += 1;
             report(function, [(entry_pc, "ambiguous canonical selector entry".to_owned())]);
             return;
         }
 
         let graph = FunctionGraph::new(self, root);
+        for point in &graph.members {
+            if !self.cfg.exit_states.contains_key(*point) {
+                function.verification.inconclusive += 1;
+                continue;
+            }
+            match verify_block(&self.program, point, &self.ssa, self.hardfork) {
+                VerifyOutcome::Agree => function.verification.verified_blocks += 1,
+                VerifyOutcome::Mismatch { pc, reason } => {
+                    function.verification.mismatches.push(VerifyMismatch { pc, reason });
+                }
+                VerifyOutcome::Inconclusive { .. } => function.verification.inconclusive += 1,
+            }
+        }
+
         let diagnostics = graph.diagnostics(self);
+        let mut warnings = function
+            .verification
+            .mismatches
+            .iter()
+            .map(|mismatch| {
+                format!("verification mismatch at pc={:#x}: {}", mismatch.pc, mismatch.reason)
+            })
+            .collect::<BTreeSet<_>>();
+        warnings.extend(
+            graph
+                .members
+                .iter()
+                .filter(|point| self.cfg.unresolved_jumps.contains(**point))
+                .map(|point| format!("unresolved dynamic jump at pc={:#x}", self.last_pc(point))),
+        );
+
+        if !warnings.is_empty() {
+            if !diagnostics.is_empty() {
+                report(function, diagnostics);
+            }
+            self.render_fallback(function, &graph, warnings);
+            return;
+        }
         if !diagnostics.is_empty() {
             report(function, diagnostics);
+            return;
+        }
+
+        if function.analyzer_type != AnalyzerType::Solidity {
             return;
         }
 
@@ -106,9 +152,6 @@ impl CanonicalAnalysis {
         let mut lower = Lowerer::new(self, &graph);
         match lower.function(root) {
             Ok(body) => {
-                if function.analyzer_type == AnalyzerType::Abi {
-                    return;
-                }
                 function.statements = vec![Statement::Assembly(body)];
                 function.render_statements();
                 function.truncations.clear();
@@ -118,6 +161,53 @@ impl CanonicalAnalysis {
                 report(function, [(entry_pc, reason)]);
             }
         }
+    }
+
+    fn render_fallback(
+        &self,
+        function: &mut AnalyzedFunction,
+        graph: &FunctionGraph<'_>,
+        warnings: BTreeSet<String>,
+    ) {
+        function.assembly_fallback = true;
+        function.pure = false;
+        function.view = false;
+        function.constant_value = None;
+        function.maybe_getter_for = None;
+        function.notices.extend(warnings.iter().map(|message| format!("WARNING: {message}")));
+
+        let mut listing = warnings
+            .into_iter()
+            .map(|warning| Statement::Expression(Expr::raw(format!("// WARNING: {warning}"))))
+            .collect::<Vec<_>>();
+        listing.push(Statement::Expression(Expr::raw(
+            "// EVM instruction listing for known reachable blocks. Execution of this placeholder reverts.",
+        )));
+        let blocks = graph.members.iter().map(|point| point.block).collect::<BTreeSet<_>>();
+        for block in blocks {
+            for instruction in self.program.block_instructions(block) {
+                let name = OpCodeInfo::from(instruction.opcode).name();
+                let bytes = heimdall_common::utils::strings::encode_hex(&instruction.immediate);
+                let operand = if bytes.is_empty() { String::new() } else { format!(" 0x{bytes}") };
+                listing.push(Statement::Expression(Expr::raw(format!(
+                    "// pc={:#06x} [{:#04x}] {name}{operand}",
+                    instruction.pc, instruction.opcode,
+                ))));
+            }
+        }
+        if function.verification.mismatches.is_empty() && !function.logic.is_empty() {
+            listing.push(Statement::Expression(Expr::raw(
+                "// Partial high-level findings for reference only. The unresolved path can change this behavior.",
+            )));
+            listing.extend(
+                function.logic.iter().flat_map(|line| line.lines()).map(|line| {
+                    Statement::Expression(Expr::raw(format!("// {}", line.trim_start())))
+                }),
+            );
+        }
+        listing.push(Statement::Expression(Expr::raw("revert(0, 0)")));
+        function.statements = vec![Statement::Assembly(listing)];
+        function.render_statements();
     }
 
     fn pc(&self, point: &ContextualPoint) -> usize {
@@ -687,13 +777,46 @@ mod tests {
     use heimdall_vm::core::opcodes;
 
     #[test]
+    fn mismatch_replaces_high_level_body_with_exact_pc_listing() {
+        let lifted = [opcodes::PUSH1, 7, opcodes::STOP];
+        let executed = [opcodes::PUSH1, 9, opcodes::STOP];
+        let mut analysis = CanonicalAnalysis::new(&lifted, HardFork::Latest);
+        analysis.program = Program::decode(&executed, HardFork::Latest);
+        let mut function = AnalyzedFunction::new("fallback", true);
+        function.analyzer_type = AnalyzerType::Solidity;
+        function.logic.push("return 7;".to_owned());
+        function.constant_value = Some("7".to_owned());
+        analysis.recover_function(&mut function, 0);
+
+        let body = function.logic.join("\n");
+        assert!(body.contains("// WARNING: verification mismatch at pc=0x0"));
+        assert!(body.contains("assembly {"));
+        assert!(body.contains("pc=0x0000 [0x60] PUSH1 0x09"));
+        assert!(body.contains("revert(0, 0)"));
+        assert!(!body.contains("Partial high-level findings"));
+        assert!(!body.contains("return 7;"));
+        assert!(function.assembly_fallback);
+        assert!(function.constant_value.is_none());
+        assert_eq!(function.verification.mismatches[0].pc, 0);
+    }
+
+    #[test]
     fn unresolved_jump_marks_function_incomplete_without_legacy_cutoff() {
         let analysis =
             CanonicalAnalysis::new(&[opcodes::CALLVALUE, opcodes::JUMP], HardFork::Latest);
         let mut function = AnalyzedFunction::new("fallback", true);
+        function.logic.push("store_a = msg.value;\nreturn store_a;".to_owned());
         analysis.recover_function(&mut function, 0);
 
+        assert!(function.logic.iter().any(|line| line.contains("Partial high-level findings")));
+        assert!(function.logic.iter().any(|line| line == "// store_a = msg.value;"));
+        assert!(function.logic.iter().any(|line| line == "// return store_a;"));
         assert!(!function.pure && !function.view);
+        assert!(function.assembly_fallback);
+        assert!(function
+            .logic
+            .iter()
+            .any(|line| line.contains("unresolved dynamic jump at pc=0x1")));
         assert!(function.notices.iter().any(|notice| notice.contains("unresolved jump at pc=0x1")));
         assert!(matches!(
             function.truncations.as_slice(),

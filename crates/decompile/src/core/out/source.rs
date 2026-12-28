@@ -175,8 +175,8 @@ pub(crate) async fn build_source(
         source = replace_identifier(&source, &old_name, &new_name);
     }
 
-    // apply LLM postprocessing to the entire contract source
-    if llm_postprocess {
+    // Preserve fallback warnings and exact instruction listings through rendering.
+    if llm_postprocess && !functions.iter().any(|function| function.assembly_fallback) {
         let postprocess_start = Instant::now();
         debug!("llm postprocessing entire contract source");
 
@@ -745,7 +745,7 @@ fn indent_source(source: &mut [String]) {
         new_line.push_str(line.trim_start());
         *line = new_line;
 
-        if line.trim().ends_with('{') {
+        if line.trim().ends_with('{') && !line.trim_start().starts_with("//") {
             indentation_level += 1;
         }
     }
@@ -759,7 +759,7 @@ fn get_indentation_imbalance(source: &[String]) -> i32 {
         if line.trim().starts_with('}') {
             indentation_level -= 1;
         }
-        if line.trim().ends_with('{') {
+        if line.trim().ends_with('{') && !line.trim_start().starts_with("//") {
             indentation_level += 1;
         }
     }

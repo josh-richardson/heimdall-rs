@@ -13,7 +13,11 @@ mod interfaces;
 mod utils;
 
 // re-export the public interface
-pub use core::{decompile, DecompileResult};
+pub use core::{
+    decompile,
+    verify::{VerifyMismatch, VerifyReport},
+    DecompileResult,
+};
 pub use error::Error;
 pub use heimdall_vm::core::hardfork::HardFork;
 pub use interfaces::{DecompilerArgs, DecompilerArgsBuilder};

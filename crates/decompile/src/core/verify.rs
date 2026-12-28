@@ -3,15 +3,23 @@
 //! Evaluates lifted [`Expr`] trees against concrete [`heimdall_vm::core::vm::VM`] executions
 //! over deterministic pseudo-random EVM environments to detect semantic mismatches.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use alloy::primitives::{Address, U256};
-use heimdall_vm::core::{constants::COINBASE_ADDRESS, vm::VM};
+use heimdall_vm::core::{
+    context::ContextualPoint,
+    opcodes::{self, OpCodeInfo, WrappedOpcode},
+    program::{BlockTerminator, Program},
+    ssa::{ContextualSsa, SsaValue},
+    vm::VM,
+    HardFork,
+};
+use serde::Serialize;
 
+use crate::core::ir::BinaryOp;
+#[cfg(test)]
 use crate::core::{
-    ir::{BinaryOp, Expr, StoragePath, UnaryOp},
+    ir::{Expr, StoragePath, UnaryOp},
     types::SolidityType,
 };
 
@@ -23,6 +31,7 @@ pub(crate) enum VerifyOutcome {
     /// The VM and the lifted expression produced different concrete values.
     Mismatch {
         /// Human-readable description of the discrepancy.
+        pc: usize,
         reason: String,
     },
     /// Verification could not reach a definitive result for this input.
@@ -32,26 +41,44 @@ pub(crate) enum VerifyOutcome {
     },
 }
 
-/// Aggregated results from differential verification across multiple concrete inputs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct VerifyReport {
-    /// Total number of differential runs executed.
-    pub(crate) runs: usize,
-    /// Number of runs where the VM and lifted expression agreed.
-    pub(crate) agreements: usize,
-    /// Descriptions of every observed mismatch.
-    pub(crate) mismatches: Vec<String>,
-    /// Number of runs that were inconclusive (e.g. VM execution error or unsupported expression).
-    pub(crate) inconclusive: usize,
+/// A discrepancy between lifted code and a concrete VM execution.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifyMismatch {
+    /// Bytecode offset of the differing instruction or block.
+    pub pc: usize,
+    /// Description of the observed discrepancy.
+    pub reason: String,
 }
 
-impl VerifyReport {
-    /// Records a single [`VerifyOutcome`] into this report.
-    pub(crate) fn record(&mut self, outcome: VerifyOutcome) {
+/// Differential verification coverage for a function, counted by contextual block.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct VerifyReport {
+    /// Blocks where at least one concrete trial completed and all completed trials agreed.
+    pub verified_blocks: usize,
+    /// Blocks with a discrepancy, including the first failing instruction and trial.
+    pub mismatches: Vec<VerifyMismatch>,
+    /// Blocks for which no trial gave a definitive result.
+    pub inconclusive: usize,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ExpressionReport {
+    runs: usize,
+    agreements: usize,
+    mismatches: Vec<VerifyMismatch>,
+    inconclusive: usize,
+}
+
+#[cfg(test)]
+impl ExpressionReport {
+    fn record(&mut self, outcome: VerifyOutcome) {
         self.runs += 1;
         match outcome {
             VerifyOutcome::Agree => self.agreements += 1,
-            VerifyOutcome::Mismatch { reason } => self.mismatches.push(reason),
+            VerifyOutcome::Mismatch { pc, reason } => {
+                self.mismatches.push(VerifyMismatch { pc, reason });
+            }
             VerifyOutcome::Inconclusive { .. } => self.inconclusive += 1,
         }
     }
@@ -73,24 +100,33 @@ pub(crate) struct EvalEnv {
     /// Contract persistent storage slots (`SLOAD`).
     pub(crate) storage: HashMap<U256, U256>,
     /// Word-addressed memory map (`MLOAD`).
+    #[cfg(test)]
     pub(crate) memory: HashMap<U256, U256>,
     /// Local variable bindings (takes precedence over builtin identifiers when present).
+    #[cfg(test)]
     pub(crate) locals: HashMap<String, U256>,
     /// `block.number` / `NUMBER`.
+    #[cfg(test)]
     pub(crate) block_number: U256,
     /// `block.timestamp` / `TIMESTAMP`.
+    #[cfg(test)]
     pub(crate) timestamp: U256,
     /// `block.chainid` / `CHAINID`.
+    #[cfg(test)]
     pub(crate) chainid: U256,
     /// `block.gaslimit` / `GASLIMIT`.
+    #[cfg(test)]
     pub(crate) gaslimit: U256,
     /// `block.basefee` / `BASEFEE`.
+    #[cfg(test)]
     pub(crate) basefee: U256,
     /// `block.coinbase` / `COINBASE`.
+    #[cfg(test)]
     pub(crate) coinbase: U256,
 }
 
 /// Evaluates a lifted [`Expr`] against a concrete [`EvalEnv`] using exact 256-bit EVM semantics.
+#[cfg(test)]
 pub(crate) fn eval_expr(expr: &Expr, env: &EvalEnv) -> Result<U256, String> {
     match expr {
         Expr::Literal(value) => Ok(*value),
@@ -137,12 +173,9 @@ pub(crate) fn eval_expr(expr: &Expr, env: &EvalEnv) -> Result<U256, String> {
 
 /// Runs differential verification between `bytecode` executed on [`VM`] and the lifted `expr`
 /// across `runs` deterministic pseudo-random [`EvalEnv`] inputs.
-pub(crate) fn verify_expr_against_bytecode(
-    bytecode: &[u8],
-    expr: &Expr,
-    runs: usize,
-) -> VerifyReport {
-    let mut report = VerifyReport::default();
+#[cfg(test)]
+fn verify_expr_against_bytecode(bytecode: &[u8], expr: &Expr, runs: usize) -> ExpressionReport {
+    let mut report = ExpressionReport::default();
     let mut rng = SplitMix64::new(0x5eed_cafe_1234_5678);
 
     for run in 0..runs {
@@ -154,6 +187,7 @@ pub(crate) fn verify_expr_against_bytecode(
     report
 }
 
+#[cfg(test)]
 fn verify_single_run(bytecode: &[u8], expr: &Expr, env: &EvalEnv, run: usize) -> VerifyOutcome {
     let address = u256_to_address(env.address);
     let origin = u256_to_address(env.origin);
@@ -202,32 +236,87 @@ fn verify_single_run(bytecode: &[u8], expr: &Expr, env: &EvalEnv, run: usize) ->
 
     let expr_value = match eval_expr(expr, env) {
         Ok(val) => val,
-        Err(reason) => return VerifyOutcome::Inconclusive { reason: format!("run {run}: {reason}") },
+        Err(reason) => {
+            return VerifyOutcome::Inconclusive { reason: format!("run {run}: {reason}") }
+        }
     };
 
     if vm_value == expr_value {
         VerifyOutcome::Agree
     } else {
         VerifyOutcome::Mismatch {
+            pc: 0,
             reason: format!("run {run}: vm={vm_value:#x}, expr={expr_value:#x}"),
         }
     }
 }
 
-/// Compares SSA definitions, recorded effects, and final stack against one concrete block visit.
-///
-/// The caller provides a VM already positioned at block entry, including its concrete stack.
-/// Unsupported opcodes produce an inconclusive result, rather than borrowing VM outputs as
-/// expected values and hiding a lifting error.
-#[cfg(test)]
+/// Check each contextual block with independently seeded stack and environment inputs.
+pub(crate) fn verify_block(
+    program: &Program,
+    point: &ContextualPoint,
+    ssa: &ContextualSsa,
+    hardfork: HardFork,
+) -> VerifyOutcome {
+    let block = &program.blocks[point.block.index()];
+    if block.terminator == BlockTerminator::Invalid {
+        return inconclusive("invalid or inactive opcode");
+    }
+    if program.block_instructions(point.block).iter().any(|instruction| instruction.truncated) {
+        return inconclusive("truncated PUSH immediate");
+    }
+    let mut rng = SplitMix64::new(0x5eed_cafe_1234_5678 ^ block.start_pc as u64);
+    let mut result = inconclusive("no completed trials");
+
+    for trial in 0..4 {
+        let env = generate_random_env(&mut rng);
+        let mut vm = VM::new(
+            &program.bytecode,
+            &env.calldata,
+            u256_to_address(env.address),
+            u256_to_address(env.origin),
+            u256_to_address(env.caller),
+            env.callvalue.to::<u128>(),
+            u128::MAX,
+        )
+        .with_hardfork(hardfork);
+        vm.instruction = block.start_pc as u128 + 1;
+        vm.storage.storage.extend(env.storage.iter().map(|(slot, value)| (*slot, *value)));
+        for _ in &ssa.blocks[point].entry_stack {
+            let input = match trial {
+                0 => U256::ZERO,
+                1 => U256::from(rng.next_u64() % 128),
+                2 => rng.next_u256(),
+                _ => U256::MAX - U256::from(rng.next_u64() % 256),
+            };
+            vm.stack.push(input, WrappedOpcode::default());
+        }
+        match verify_ssa_block(program, point, ssa, &mut vm) {
+            VerifyOutcome::Agree => result = VerifyOutcome::Agree,
+            VerifyOutcome::Mismatch { pc, reason } => {
+                return VerifyOutcome::Mismatch { pc, reason: format!("trial {trial}: {reason}") };
+            }
+            outcome @ VerifyOutcome::Inconclusive { .. } => {
+                if result != VerifyOutcome::Agree {
+                    result = outcome;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn inconclusive(reason: impl Into<String>) -> VerifyOutcome {
+    VerifyOutcome::Inconclusive { reason: reason.into() }
+}
+
+/// Compares SSA definitions, effect operands, branch operands, and final stack for one block.
 fn verify_ssa_block(
-    program: &heimdall_vm::core::program::Program,
-    point: &heimdall_vm::core::context::ContextualPoint,
-    ssa: &heimdall_vm::core::ssa::ContextualSsa,
+    program: &Program,
+    point: &ContextualPoint,
+    ssa: &ContextualSsa,
     vm: &mut VM,
 ) -> VerifyOutcome {
-    use heimdall_vm::core::{opcodes, ssa::SsaValue};
-
     let block = &ssa.blocks[point];
     let mut values = block
         .entry_stack
@@ -235,74 +324,193 @@ fn verify_ssa_block(
         .copied()
         .zip(vm.stack.stack.iter().map(|frame| frame.value))
         .collect::<HashMap<_, _>>();
-    for &id in &block.definitions {
-        let value = match ssa.value(id) {
-            Some(SsaValue::Constant(value)) => *value,
-            Some(SsaValue::Operation { opcode, inputs, .. }) => {
-                let args =
-                    inputs.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
-                let evaluated = match (*opcode, args.as_deref()) {
-                    (opcodes::ADD, Some([a, b])) => Some(eval_binary(BinaryOp::Add, *a, *b)),
-                    (opcodes::SUB, Some([a, b])) => Some(eval_binary(BinaryOp::Sub, *a, *b)),
-                    (opcodes::LT, Some([a, b])) => Some(eval_binary(BinaryOp::Lt, *a, *b)),
-                    (opcodes::GT, Some([a, b])) => Some(eval_binary(BinaryOp::Gt, *a, *b)),
-                    (opcodes::EQ, Some([a, b])) => Some(eval_binary(BinaryOp::Eq, *a, *b)),
-                    (opcodes::ISZERO, Some([a])) => Some(u256_bool(a.is_zero())),
-                    _ => None,
-                };
-                let Some(value) = evaluated else {
-                    return VerifyOutcome::Inconclusive {
-                        reason: format!("unsupported SSA opcode {opcode:#x}"),
-                    };
-                };
-                value
-            }
-            _ => return VerifyOutcome::Inconclusive { reason: "SSA definition missing".to_owned() },
-        };
-        values.insert(id, value);
-    }
+    let mut definitions = block.definitions.iter();
+    let mut effects = block.effects.iter().peekable();
     for instruction in program.block_instructions(point.block) {
-        let Ok(run) = vm.step() else {
-            return VerifyOutcome::Inconclusive {
-                reason: format!("VM step failed at pc={:#x}", instruction.pc),
+        let pc = instruction.pc;
+        let opcode = instruction.opcode;
+        let mismatch = |reason: &str| VerifyOutcome::Mismatch { pc, reason: reason.to_owned() };
+        let observed_inputs = vm.stack.stack.iter().map(|frame| frame.value);
+        let info = OpCodeInfo::from(opcode);
+        if vm.stack.stack.len() < usize::from(info.inputs()) {
+            return inconclusive(format!("synthetic stack underflow at pc={pc:#x}"));
+        }
+        if matches!(opcode, opcodes::JUMP | opcodes::JUMPI) {
+            let Some(target) = block.jump_target.and_then(|id| values.get(&id)).copied() else {
+                return inconclusive(format!("no concrete SSA jump destination at pc={pc:#x}"));
             };
-        };
-        let observed = &run.last_instruction.inputs;
-        if let Some(effect) = block.effects.iter().find(|effect| effect.pc == instruction.pc) {
-            let expected =
-                effect.inputs.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
-            if expected.as_ref() != Some(observed) {
-                return VerifyOutcome::Mismatch {
-                    reason: format!(
-                        "effect operands differ at pc={:#x}: {expected:?} vs {observed:?}",
-                        instruction.pc
-                    ),
+            if Some(target) != observed_inputs.clone().next() {
+                return mismatch("jump destination differs");
+            }
+            if opcode == opcodes::JUMPI {
+                let Some(condition) = block.condition.and_then(|id| values.get(&id)).copied()
+                else {
+                    return inconclusive(format!("no concrete SSA branch condition at pc={pc:#x}"));
                 };
+                if Some(condition) != observed_inputs.clone().nth(1) {
+                    return mismatch("branch condition differs");
+                }
             }
         }
-        if instruction.opcode == opcodes::JUMPI &&
-            block.condition.and_then(|id| values.get(&id)) != observed.get(1)
+        if let Some(effect) = effects.next_if(|effect| effect.pc == pc) {
+            let Some(expected) =
+                effect.inputs.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>()
+            else {
+                return inconclusive(format!("no concrete SSA effect operands at pc={pc:#x}"));
+            };
+            if effect.opcode != opcode ||
+                expected.into_iter().ne(observed_inputs.take(usize::from(info.inputs())))
+            {
+                return mismatch("effect opcode or operands differ");
+            }
+        }
+
+        let mut expected = Vec::new();
+        if !matches!(opcode, opcodes::DUP1..=opcodes::DUP16 | opcodes::SWAP1..=opcodes::SWAP16) {
+            for _ in 0..info.outputs() {
+                let Some((&id, definition)) =
+                    definitions.next().and_then(|id| ssa.value(*id).map(|value| (id, value)))
+                else {
+                    return mismatch("SSA definition missing");
+                };
+                let value = match definition {
+                    SsaValue::Constant(value) => *value,
+                    SsaValue::Operation { opcode, inputs, .. } => {
+                        let args = inputs
+                            .iter()
+                            .map(|id| values.get(id).copied())
+                            .collect::<Option<Vec<_>>>();
+                        let Some(value) =
+                            args.and_then(|args| eval_ssa_operation(*opcode, &args, vm))
+                        else {
+                            return inconclusive(format!(
+                                "unsupported SSA operation {opcode:#x} at pc={pc:#x}"
+                            ));
+                        };
+                        value
+                    }
+                    _ => return mismatch("unexpected SSA definition"),
+                };
+                expected.push(value);
+                values.insert(id, value);
+            }
+        }
+
+        // A synthetic entry stack can supply a jump destination that no predecessor
+        // would produce. Never hand a taken invalid jump to the VM's jump handler.
+        if (opcode == opcodes::JUMP ||
+            (opcode == opcodes::JUMPI &&
+                vm.stack.stack.get(1).is_some_and(|frame| !frame.value.is_zero()))) &&
+            !vm.stack
+                .stack
+                .front()
+                .and_then(|frame| usize::try_from(frame.value).ok())
+                .is_some_and(|target| program.is_valid_jumpdest(target))
         {
+            return inconclusive(format!("synthetic jump target is invalid at pc={pc:#x}"));
+        }
+        if exceeds_memory_bound(opcode, vm) {
+            return inconclusive(format!("synthetic memory range exceeds VM bounds at pc={pc:#x}"));
+        }
+        let Ok(run) = vm.step() else {
+            return inconclusive(format!("VM step failed at pc={pc:#x}"));
+        };
+        let observed = run.last_instruction;
+        if !expected.is_empty() && expected != observed.outputs {
             return VerifyOutcome::Mismatch {
-                reason: format!("branch condition differs at pc={:#x}", instruction.pc),
+                pc,
+                reason: format!(
+                    "SSA outputs {expected:?} differ from VM outputs {:?}",
+                    observed.outputs
+                ),
             };
         }
     }
 
-    let expected =
-        block.exit_stack.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
-    let observed = vm.stack.stack.iter().map(|frame| frame.value).collect::<Vec<_>>();
-    if expected.as_ref() != Some(&observed) {
+    let Some(expected) =
+        block.exit_stack.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>()
+    else {
+        return inconclusive("no concrete SSA exit stack");
+    };
+    let observed = vm.stack.stack.iter().map(|frame| frame.value);
+    if expected.into_iter().ne(observed) {
         return VerifyOutcome::Mismatch {
-            reason: format!(
-                "exit stack differs at block {:?}: {expected:?} vs {observed:?}",
-                point.block
-            ),
+            pc: program.blocks[point.block.index()].start_pc,
+            reason: "exit stack differs".to_owned(),
         };
     }
     VerifyOutcome::Agree
 }
 
+fn exceeds_memory_bound(opcode: u8, vm: &VM) -> bool {
+    // Limit requests to ranges the concrete VM models without clamping. In particular,
+    // copy operations can allocate a buffer before the VM applies its per-access cap.
+    let max = U256::from(65_536);
+    let beyond = |slot: usize| vm.stack.stack.get(slot).is_some_and(|frame| frame.value > max);
+    match opcode {
+        opcodes::MLOAD | opcodes::MSTORE | opcodes::MSTORE8 => beyond(0),
+        opcodes::CALLDATACOPY | opcodes::CODECOPY | opcodes::RETURNDATACOPY => {
+            beyond(0) || beyond(2)
+        }
+        opcodes::EXTCODECOPY => beyond(1) || beyond(3),
+        opcodes::MCOPY => beyond(0) || beyond(1) || beyond(2),
+        opcodes::RETURN | opcodes::REVERT | opcodes::LOG0..=opcodes::LOG4 => beyond(0) || beyond(1),
+        _ => false,
+    }
+}
+
+fn eval_ssa_operation(opcode: u8, args: &[U256], vm: &VM) -> Option<U256> {
+    let op = match opcode {
+        opcodes::ADD => BinaryOp::Add,
+        opcodes::SUB => BinaryOp::Sub,
+        opcodes::MUL => BinaryOp::Mul,
+        opcodes::DIV => BinaryOp::Div,
+        opcodes::MOD => BinaryOp::Mod,
+        opcodes::EXP => BinaryOp::Exp,
+        opcodes::LT => BinaryOp::Lt,
+        opcodes::GT => BinaryOp::Gt,
+        opcodes::EQ => BinaryOp::Eq,
+        opcodes::AND => BinaryOp::BitAnd,
+        opcodes::OR => BinaryOp::BitOr,
+        opcodes::XOR => BinaryOp::BitXor,
+        opcodes::SHL | opcodes::SHR => {
+            let [shift, value] = args else { return None };
+            let op = if opcode == opcodes::SHL { BinaryOp::Shl } else { BinaryOp::Shr };
+            return Some(eval_binary(op, *value, *shift));
+        }
+        _ => {
+            return match (opcode, args) {
+                (opcodes::ISZERO, [a]) => Some(u256_bool(a.is_zero())),
+                (opcodes::NOT, [a]) => Some(!a),
+                (opcodes::CALLDATALOAD, [offset]) => {
+                    Some(read_calldata_word(&vm.calldata, *offset))
+                }
+                (opcodes::CALLDATASIZE, []) => Some(U256::from(vm.calldata.len())),
+                (opcodes::ADDRESS, []) => Some(address_to_u256(vm.address)),
+                (opcodes::CALLER, []) => Some(address_to_u256(vm.caller)),
+                (opcodes::ORIGIN, []) => Some(address_to_u256(vm.origin)),
+                (opcodes::CALLVALUE, []) => Some(U256::from(vm.value)),
+                (opcodes::SLOAD, [slot]) => {
+                    Some(vm.storage.storage.get(slot).copied().unwrap_or_default())
+                }
+                (opcodes::MLOAD, [offset]) => {
+                    let offset = usize::try_from(*offset).ok()?;
+                    let mut word = [0; 32];
+                    if let Some(bytes) = vm.memory.memory.get(offset..) {
+                        let len = bytes.len().min(32);
+                        word[..len].copy_from_slice(&bytes[..len]);
+                    }
+                    Some(U256::from_be_bytes(word))
+                }
+                _ => None,
+            }
+        }
+    };
+    let [lhs, rhs] = args else { return None };
+    Some(eval_binary(op, *lhs, *rhs))
+}
+
+#[cfg(test)]
 fn eval_identifier(name: &str, env: &EvalEnv) -> Result<U256, String> {
     if let Some(local) = env.locals.get(name) {
         return Ok(*local);
@@ -379,6 +587,7 @@ fn eval_binary(op: BinaryOp, lhs: U256, rhs: U256) -> U256 {
     }
 }
 
+#[cfg(test)]
 fn eval_cast(ty: &SolidityType, value: U256) -> U256 {
     match ty.without_location() {
         SolidityType::Address => value & bit_mask(160),
@@ -389,6 +598,7 @@ fn eval_cast(ty: &SolidityType, value: U256) -> U256 {
     }
 }
 
+#[cfg(test)]
 fn bit_mask(bits: usize) -> U256 {
     if bits == 0 {
         U256::ZERO
@@ -457,14 +667,22 @@ fn generate_random_env(rng: &mut SplitMix64) -> EvalEnv {
         callvalue,
         calldata,
         storage,
+        #[cfg(test)]
         memory: HashMap::new(),
+        #[cfg(test)]
         locals: HashMap::new(),
+        #[cfg(test)]
         block_number: U256::from(1u8),
+        #[cfg(test)]
         timestamp: U256::from(rng.next_u64()),
+        #[cfg(test)]
         chainid: U256::from(1u8),
+        #[cfg(test)]
         gaslimit: U256::from(1u8),
+        #[cfg(test)]
         basefee: U256::from(1u8),
-        coinbase: *COINBASE_ADDRESS,
+        #[cfg(test)]
+        coinbase: *heimdall_vm::core::constants::COINBASE_ADDRESS,
     }
 }
 
