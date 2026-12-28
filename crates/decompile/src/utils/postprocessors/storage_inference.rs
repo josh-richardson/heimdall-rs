@@ -4,7 +4,6 @@ use crate::{
     core::{
         ir::{BinaryOp, Expr, Statement, StoragePath},
         postprocess::PostprocessorState,
-        types::SolidityType,
     },
     Error,
 };
@@ -56,37 +55,24 @@ fn path_from_keccak(expr: &Expr) -> Option<StoragePath> {
     }
 }
 
-fn cast_width(ty: &SolidityType) -> Option<u16> {
-    match ty.without_location() {
-        SolidityType::Address => Some(160),
-        SolidityType::Bool => Some(8),
-        SolidityType::Uint(width) | SolidityType::Int(width) => Some(width),
-        SolidityType::FixedBytes(size) => Some(u16::from(size) * 8),
-        _ => None,
-    }
-}
-
-fn packed_path(expr: &Expr) -> Option<StoragePath> {
-    let Expr::Cast { ty, value } = expr else { return None };
-    let width = cast_width(ty)?;
-    if width >= 256 {
-        return None;
-    }
-
-    match &**value {
-        Expr::StorageAccess(path) => {
-            Some(StoragePath::PackedField { parent: path.clone(), bit_offset: 0, bit_width: width })
+fn array_path(root: &Expr, offset: &Expr) -> StoragePath {
+    if let Expr::Binary { op: BinaryOp::Add, lhs, rhs } = offset {
+        for (index, field) in [(&**lhs, &**rhs), (&**rhs, &**lhs)] {
+            if let (Some((_, stride)), Expr::Literal(field)) =
+                (super::packed_storage::array_stride(index), field)
+            {
+                if *field < U256::from(stride) {
+                    return StoragePath::Field {
+                        parent: Box::new(array_path(root, index)),
+                        offset: *field,
+                    };
+                }
+            }
         }
-        Expr::Binary { op: BinaryOp::Shr, lhs, rhs } => {
-            let Expr::StorageAccess(path) = &**lhs else { return None };
-            let Expr::Literal(offset) = &**rhs else { return None };
-            Some(StoragePath::PackedField {
-                parent: path.clone(),
-                bit_offset: (*offset).try_into().ok()?,
-                bit_width: width,
-            })
-        }
-        _ => None,
+    }
+    StoragePath::DynamicArray {
+        parent: Box::new(path_from_slot(root.clone())),
+        index: Box::new(offset.clone()),
     }
 }
 
@@ -99,12 +85,7 @@ fn path_from_slot(slot: Expr) -> StoragePath {
         for (hash, offset) in [(&**lhs, &**rhs), (&**rhs, &**lhs)] {
             let Expr::Keccak { preimage: Some(words), .. } = hash else { continue };
             match words.as_slice() {
-                [root] => {
-                    return StoragePath::DynamicArray {
-                        parent: Box::new(path_from_slot(root.clone())),
-                        index: Box::new(offset.clone()),
-                    }
-                }
+                [root] => return array_path(root, offset),
                 [key, root] => {
                     let parent = StoragePath::Mapping {
                         parent: Box::new(path_from_slot(root.clone())),
@@ -118,6 +99,22 @@ fn path_from_slot(slot: Expr) -> StoragePath {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    if let Expr::Binary { op: BinaryOp::Add, lhs, rhs } = &slot {
+        for (base, offset) in [(&**lhs, &**rhs), (&**rhs, &**lhs)] {
+            if let (Expr::Binary { op: BinaryOp::Add, .. }, Expr::Literal(offset)) = (base, offset)
+            {
+                let base_path = path_from_slot(base.clone());
+                if let StoragePath::DynamicArray { index, .. } = &base_path {
+                    if super::packed_storage::array_stride(index)
+                        .is_some_and(|(_, stride)| *offset < U256::from(stride))
+                    {
+                        return StoragePath::Field { parent: Box::new(base_path), offset: *offset };
+                    }
+                }
             }
         }
     }
@@ -137,7 +134,7 @@ pub(crate) fn storage_inference_postprocessor(
             state.keccak_preimages.entry(original).or_default().push(preimage.clone());
         }
         *statement = Statement::Noop;
-        return Ok(())
+        return Ok(());
     }
 
     if matches!(statement, Statement::Else) {
@@ -149,7 +146,7 @@ pub(crate) fn storage_inference_postprocessor(
         }
         state.symbolic_memory_scopes.push(state.symbolic_memory.clone());
         state.keccak_preimage_scopes.push(state.keccak_preimages.clone());
-        return Ok(())
+        return Ok(());
     }
 
     if matches!(statement, Statement::CloseBlock) {
@@ -159,18 +156,18 @@ pub(crate) fn storage_inference_postprocessor(
         if let Some(parent) = state.keccak_preimage_scopes.pop() {
             state.keccak_preimages = parent;
         }
-        return Ok(())
+        return Ok(());
     }
 
     statement.visit_exprs_mut(&mut |expr| {
         resolve_keccak(expr, state);
         if let Expr::StorageAccess(path) = expr {
             if let StoragePath::Slot { slot } = &**path {
-                *path = Box::new(path_from_slot(*slot.clone()));
+                **path = path_from_slot(*slot.clone());
             }
         }
-        if let Some(path) = packed_path(expr) {
-            *expr = Expr::StorageAccess(Box::new(path));
+        if let Some(packed) = super::packed_storage::packed_read(expr) {
+            *expr = packed;
         }
     });
 
@@ -193,7 +190,10 @@ pub(crate) fn storage_inference_postprocessor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ir::RenderTarget;
+    use crate::core::{
+        ir::{BinaryOp, RenderTarget},
+        types::SolidityType,
+    };
 
     fn memory_write(offset: u64, value: Expr) -> Statement {
         Statement::Assign {
@@ -295,14 +295,14 @@ mod tests {
         });
         storage_inference_postprocessor(&mut statement, &mut PostprocessorState::default())
             .unwrap();
+        let Statement::Return(Expr::Cast { ty: SolidityType::Address, value }) = statement else {
+            panic!("expected address-typed field evidence");
+        };
         assert!(matches!(
-            statement,
-            Statement::Return(Expr::StorageAccess(path))
-                if matches!(*path, StoragePath::PackedField {
-                    bit_offset: 32,
-                    bit_width: 160,
-                    ..
-                })
+            *value,
+            Expr::StorageAccess(path) if matches!(*path, StoragePath::PackedField {
+                bit_offset: 32, bit_width: 160, ..
+            })
         ));
     }
 
@@ -315,5 +315,22 @@ mod tests {
         };
         let path = path_from_slot(Expr::binary(BinaryOp::Add, hash, Expr::identifier("arg0")));
         assert!(matches!(path, StoragePath::DynamicArray { .. }));
+    }
+
+    #[test]
+    fn recognizes_a_field_of_an_array_with_explicit_stride() {
+        let root = Expr::Literal(U256::from(7));
+        let hash = Expr::Keccak {
+            offset: Box::new(Expr::Literal(U256::ZERO)),
+            size: Box::new(Expr::Literal(U256::from(32))),
+            preimage: Some(vec![root]),
+        };
+        let index =
+            Expr::binary(BinaryOp::Mul, Expr::identifier("arg0"), Expr::Literal(U256::from(2)));
+        let element = Expr::binary(BinaryOp::Add, hash, index.clone());
+        let path =
+            path_from_slot(Expr::binary(BinaryOp::Add, element, Expr::Literal(U256::from(1))));
+        assert!(matches!(path, StoragePath::Field { parent, offset }
+            if offset == U256::from(1) && matches!(&*parent, StoragePath::DynamicArray { index: recovered, .. } if **recovered == index)));
     }
 }

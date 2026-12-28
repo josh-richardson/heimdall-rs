@@ -130,7 +130,15 @@ fn is_upper_96_bit_mask(expr: &Expr, target: &Expr) -> bool {
 }
 
 fn unwrap_packed_address_write(target: &Expr, value: Expr, state: &PostprocessorState) -> Expr {
-    if infer_type(target, state).without_location() != SolidityType::Address {
+    // The layout pass rewrites proven fields before naming storage. A remaining write to a
+    // physical word must keep its original mask, even when the slot has an address type hint.
+    let mut root = target;
+    while let Expr::Index { base, .. } | Expr::Member { base, .. } = root {
+        root = base;
+    }
+    if matches!(root, Expr::Identifier(name) if state.storage_root_slots.contains_key(name)) ||
+        infer_type(target, state).without_location() != SolidityType::Address
+    {
         return value;
     }
     match value {
@@ -465,6 +473,12 @@ mod tests {
         ];
         let mut state = PostprocessorState::default();
         state.storage_type_map.insert("token0".to_string(), SolidityType::Address);
+
+        let mut raw = function.clone();
+        let mut raw_state = state.clone();
+        raw_state.storage_root_slots.insert("token0".to_string(), Expr::Literal(U256::ZERO));
+        finalize_function(&mut raw, &mut raw_state).unwrap();
+        assert_eq!(raw.statements, function.statements);
 
         finalize_function(&mut function, &mut state).unwrap();
 

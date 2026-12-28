@@ -354,6 +354,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
     // get a new PostprocessorOrchestrator
     // note: this will do nothing if the include_solidity and include_yul flags are false
     let mut postprocessor = PostprocessOrchestrator::new(analyzer_type)?;
+    postprocessor.prepare_storage(&mut analyzed_functions)?;
     let states = analyzed_functions
         .iter_mut()
         .filter_map(|f| {
@@ -377,6 +378,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             (name.clone(), if rendered == "0" { "0x00".to_string() } else { rendered })
         })
         .collect::<HashMap<String, String>>();
+    let last_state = states.last();
     let storage_variables = states
         .iter()
         .flat_map(|state| state.storage_type_map.iter())
@@ -387,19 +389,27 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
                     typ: typ.clone(),
                     slot: storage_slots.get(name).cloned(),
                     is_transient: false,
+                    bit_offset: last_state
+                        .and_then(|state| state.storage_bit_offsets.get(name).copied()),
+                    packed_struct: last_state
+                        .and_then(|state| state.storage_structs.get(name).cloned()),
                 },
             )
         })
-        .chain(states.iter().flat_map(|state| state.transient_type_map.iter()).map(|(name, typ)| {
-            (
-                name.clone(),
-                StorageVariable {
-                    typ: typ.clone(),
-                    slot: transient_slots.get(name).cloned(),
-                    is_transient: true,
-                },
-            )
-        }))
+        .chain(states.iter().flat_map(|state| state.transient_type_map.iter()).map(
+            |(name, typ)| {
+                (
+                    name.clone(),
+                    StorageVariable {
+                        typ: typ.clone(),
+                        slot: transient_slots.get(name).cloned(),
+                        is_transient: true,
+                        bit_offset: None,
+                        packed_struct: None,
+                    },
+                )
+            },
+        ))
         .collect::<HashMap<_, _>>();
 
     if analyzer_type == AnalyzerType::Solidity {

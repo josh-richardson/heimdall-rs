@@ -12,6 +12,7 @@ mod deadcode;
 mod getter;
 mod inline;
 mod memory;
+pub(crate) mod packed_storage;
 mod storage;
 mod storage_inference;
 mod transient;

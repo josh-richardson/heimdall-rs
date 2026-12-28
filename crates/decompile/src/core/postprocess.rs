@@ -9,10 +9,11 @@ use crate::{
     utils::postprocessors::{
         arithmetic_postprocessor, bitwise_mask_postprocessor, detect_string_storage_getter,
         eliminate_dead_variables, finalize_function, inline_single_use_variables,
-        memory_postprocessor, normalize_typed_returns, storage_inference_postprocessor,
-        storage_postprocessor, structure_control_flow, transient_postprocessor,
-        type_cleanup_postprocessor, variable_postprocessor, IrFunctionPostprocessor,
-        IrPostprocessor,
+        memory_postprocessor, normalize_typed_returns,
+        packed_storage::{self, PackedLayout},
+        storage_inference_postprocessor, storage_postprocessor, structure_control_flow,
+        transient_postprocessor, type_cleanup_postprocessor, variable_postprocessor,
+        IrFunctionPostprocessor, IrPostprocessor,
     },
     Error,
 };
@@ -211,6 +212,9 @@ pub(crate) struct PostprocessorState {
     pub storage_type_hints: HashMap<Expr, SolidityType>,
     /// Generated variable names mapped back to their physical base slots.
     pub storage_root_slots: HashMap<String, Expr>,
+    pub packed_layouts: HashMap<Expr, PackedLayout>,
+    pub storage_bit_offsets: HashMap<String, u16>,
+    pub storage_structs: HashMap<String, (String, Vec<packed_storage::LayoutField>)>,
     /// A mapping from storage locations to their corresponding variable names
     pub storage_map: HashMap<Expr, Expr>,
     /// A mapping which holds inferred types for storage variables
@@ -241,6 +245,7 @@ pub(crate) struct PostprocessOrchestrator {
     ir_function_passes: Vec<IrFunctionPostprocessor>,
     /// The state shared between postprocessors
     state: PostprocessorState,
+    storage_prepared: bool,
 }
 
 impl PostprocessOrchestrator {
@@ -251,6 +256,7 @@ impl PostprocessOrchestrator {
             ir_passes: Vec::new(),
             ir_function_passes: Vec::new(),
             state: PostprocessorState::default(),
+            storage_prepared: false,
         };
         orchestrator.register_passes()?;
         Ok(orchestrator)
@@ -281,6 +287,23 @@ impl PostprocessOrchestrator {
         Ok(())
     }
 
+    pub(crate) fn prepare_storage(
+        &mut self,
+        functions: &mut [AnalyzedFunction],
+    ) -> Result<(), Error> {
+        if self.typ == AnalyzerType::Solidity {
+            for function in functions.iter_mut() {
+                let mut state = PostprocessorState::default();
+                for statement in &mut function.statements {
+                    storage_inference_postprocessor(statement, &mut state)?;
+                }
+            }
+            self.state.packed_layouts = packed_storage::recover_layouts(functions);
+        }
+        self.storage_prepared = true;
+        Ok(())
+    }
+
     /// Performs postprocessing
     pub(crate) fn postprocess(
         &mut self,
@@ -292,11 +315,19 @@ impl PostprocessOrchestrator {
         );
         let start_postprocess_time = Instant::now();
 
+        if !self.storage_prepared {
+            self.prepare_storage(std::slice::from_mut(function))?;
+            self.storage_prepared = false;
+        }
+
         // get postprocessor state
         let mut state = PostprocessorState {
             storage_roots: self.state.storage_roots.clone(),
             storage_type_hints: self.state.storage_type_hints.clone(),
             storage_root_slots: self.state.storage_root_slots.clone(),
+            packed_layouts: self.state.packed_layouts.clone(),
+            storage_bit_offsets: self.state.storage_bit_offsets.clone(),
+            storage_structs: self.state.storage_structs.clone(),
             storage_map: self.state.storage_map.clone(),
             transient_root_slots: self.state.transient_root_slots.clone(),
             transient_map: self.state.transient_map.clone(),
@@ -329,14 +360,6 @@ impl PostprocessOrchestrator {
             (String::from(".gaslimit"), SolidityType::Uint(256)),
             (String::from(".chainid"), SolidityType::Uint(256)),
         ]);
-
-        // Storage inference must run before getter detection and before memory accesses are
-        // renamed.
-        if self.typ == AnalyzerType::Solidity {
-            for statement in &mut function.statements {
-                storage_inference_postprocessor(statement, &mut state)?;
-            }
-        }
 
         // A direct storage return is a getter even when mapping/array keys are function arguments.
         if function.view {
@@ -421,6 +444,15 @@ impl PostprocessOrchestrator {
             pass(function, &mut state)?;
         }
 
+        // A single-field getter must resolve to the exact field, even when other fields share
+        // its physical slot. Tuple getters retain their function bodies.
+        if function.view && !function.payable && function.truncations.is_empty() {
+            if let [Statement::Return(Expr::Identifier(name))] = function.statements.as_slice() {
+                if state.storage_bit_offsets.contains_key(name) {
+                    function.maybe_getter_for = Some(name.clone());
+                }
+            }
+        }
         function.render_statements();
 
         // wherever storage_map contains a value that doesnt exist in storage_type_map, add it with
@@ -452,7 +484,9 @@ impl PostprocessOrchestrator {
                 .state
                 .storage_root_slots
                 .iter()
-                .filter(|(_, slot)| *slot == getter_for)
+                .filter(|(name, slot)| {
+                    *slot == getter_for && !self.state.storage_bit_offsets.contains_key(*name)
+                })
                 .min_by_key(|(name, _)| *name)
             {
                 function.maybe_getter_for = Some(name.clone());
@@ -557,6 +591,34 @@ mod tests {
                 value: Box::new(SolidityType::FixedBytes(32)),
             })
         );
+    }
+
+    #[test]
+    fn matches_a_packed_getter_to_its_exact_field() {
+        let getter = |selector, offset| {
+            let mut function = AnalyzedFunction::new(selector, false);
+            function.analyzer_type = AnalyzerType::Solidity;
+            function.view = true;
+            function.payable = false;
+            function.returns = Some(SolidityType::Uint(112));
+            function.statements.push(Statement::Return(Expr::StorageAccess(Box::new(
+                StoragePath::PackedField {
+                    parent: Box::new(StoragePath::Slot {
+                        slot: Box::new(Expr::Literal(U256::from(8))),
+                    }),
+                    bit_offset: offset,
+                    bit_width: 112,
+                },
+            ))));
+            function
+        };
+        let mut functions = [getter("00000000", 0), getter("00000001", 112)];
+        let mut orchestrator = PostprocessOrchestrator::new(AnalyzerType::Solidity).unwrap();
+        orchestrator.prepare_storage(&mut functions).unwrap();
+        orchestrator.postprocess(&mut functions[0]).unwrap();
+        orchestrator.postprocess(&mut functions[1]).unwrap();
+        assert_eq!(functions[0].maybe_getter_for.as_deref(), Some("store_8_0"));
+        assert_eq!(functions[1].maybe_getter_for.as_deref(), Some("store_8_14"));
     }
 
     #[test]

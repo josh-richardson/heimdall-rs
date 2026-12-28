@@ -76,7 +76,7 @@ fn is_collection(path: &StoragePath) -> bool {
     }
 }
 
-fn naming_key(path: &StoragePath) -> Expr {
+pub(crate) fn packed_key(path: &StoragePath) -> Expr {
     match path {
         StoragePath::PackedField { parent, bit_offset, bit_width } if !is_collection(parent) => {
             Expr::Call {
@@ -113,17 +113,21 @@ fn render_path(path: &StoragePath, root: &str) -> Expr {
             base: Box::new(render_path(parent, root)),
             member: format!("field_{offset}"),
         },
-        StoragePath::PackedField { parent, bit_offset, .. } => {
-            if is_collection(parent) {
-                Expr::Member {
-                    base: Box::new(render_path(parent, root)),
-                    member: format!("field_{bit_offset}"),
-                }
-            } else {
-                Expr::identifier(root)
-            }
+        StoragePath::PackedField { .. } => unreachable!("packed paths are rendered separately"),
+    }
+}
+
+fn render_packed_path(path: &StoragePath, root: &str) -> Expr {
+    let path = super::packed_storage::element_path(path);
+    if let StoragePath::DynamicArray { parent, index } = path {
+        if let Some((index, _)) = super::packed_storage::array_stride(index) {
+            return Expr::Index {
+                base: Box::new(render_path(parent, root)),
+                index: Box::new(index.clone()),
+            };
         }
     }
+    render_path(path, root)
 }
 
 fn storage_type(
@@ -157,13 +161,8 @@ fn storage_type(
         StoragePath::Field { parent, .. } => {
             storage_type(parent, SolidityType::FixedBytes(32), state, collapse_dynamic)
         }
-        StoragePath::PackedField { parent, bit_width, .. } => {
-            let packed_type = if *bit_width == 160 {
-                SolidityType::Address
-            } else {
-                SolidityType::Uint(*bit_width)
-            };
-            storage_type(parent, packed_type, state, collapse_dynamic)
+        StoragePath::PackedField { parent, .. } => {
+            storage_type(parent, leaf, state, collapse_dynamic)
         }
     }
 }
@@ -192,17 +191,30 @@ pub(crate) fn storage_postprocessor(
     statement.visit_exprs_mut(&mut |expr| {
         let original = expr.clone();
         let Expr::StorageAccess(path) = expr else { return };
-        let key = if state.storage_type_hints.contains_key(path.root()) {
-            path.root().clone()
-        } else {
-            naming_key(path)
+        let packed = match &**path {
+            StoragePath::PackedField { parent, bit_offset, bit_width } => {
+                Some((&**parent, *bit_offset, *bit_width))
+            }
+            _ => None,
         };
+        let parent = packed.map_or(&**path, |(parent, ..)| parent);
+        let layout = state.packed_layouts.get(path.root());
+        let field = packed.and_then(|(parent, offset, width)| layout?.field(parent, offset, width));
+        let key = if field.is_some() { packed_key(path) } else { path.root().clone() };
         let known = match path.root() {
             Expr::Literal(slot) => known_storage_slot(*slot),
             _ => None,
         };
         let root = state.storage_roots.get(&key).cloned().unwrap_or_else(|| {
-            let root = if let Some((name, _)) = &known {
+            let root = if let (Some(field), Some(layout), Expr::Literal(slot)) =
+                (field, layout, path.root())
+            {
+                if layout.collection {
+                    format!("storage_map_{slot}")
+                } else {
+                    format!("store_{slot}_{}", field.offset / 8)
+                }
+            } else if let Some((name, _)) = &known {
                 (*name).to_string()
             } else {
                 let suffix = base26_encode(state.storage_roots.len() + 1);
@@ -217,14 +229,52 @@ pub(crate) fn storage_postprocessor(
         });
         if let Some((_, Some(known_ty))) = known {
             if !is_collection(path) &&
-                matches!(state.storage_type_map.get(&root), None | Some(SolidityType::FixedBytes(32)))
+                matches!(
+                    state.storage_type_map.get(&root),
+                    None | Some(SolidityType::FixedBytes(32))
+                )
             {
                 state.storage_type_map.insert(root.clone(), known_ty);
             }
         }
         state.storage_root_slots.entry(root.clone()).or_insert_with(|| path.root().clone());
-        let replacement = render_path(path, &root);
-        observed_paths.push((root, (**path).clone()));
+        let mut replacement = if field.is_some() {
+            render_packed_path(parent, &root)
+        } else {
+            render_path(parent, &root)
+        };
+        if let (Some(field), Some(layout)) = (field, layout) {
+            if layout.collection {
+                let name = super::packed_storage::PackedLayout::struct_name(path.root());
+                state.storage_structs.insert(root.clone(), (name.clone(), layout.fields.clone()));
+                let ty = storage_type(
+                    super::packed_storage::element_path(parent),
+                    SolidityType::Custom(name),
+                    state,
+                    false,
+                );
+                state.storage_type_map.insert(root, ty);
+                replacement = Expr::Member { base: Box::new(replacement), member: field.member() };
+            } else {
+                state.storage_bit_offsets.insert(root.clone(), field.offset);
+                state.storage_type_map.insert(root, field.ty());
+            }
+        } else {
+            observed_paths.push((root, parent.clone()));
+            if let Some((_, offset, width)) = packed {
+                if !state.storage_type_hints.contains_key(path.root()) {
+                    if offset != 0 {
+                        replacement = Expr::binary(
+                            BinaryOp::Shr,
+                            replacement,
+                            Expr::Literal(U256::from(offset)),
+                        );
+                    }
+                    replacement =
+                        Expr::Cast { ty: SolidityType::Uint(width), value: Box::new(replacement) };
+                }
+            }
+        }
         state.storage_map.insert(original, replacement.clone());
         *expr = replacement;
     });
@@ -257,7 +307,7 @@ pub(crate) fn storage_postprocessor(
         !root.starts_with("storage_map_") &&
         !state.storage_root_slots.contains_key(&root)
     {
-        return Ok(())
+        return Ok(());
     }
 
     // Only record the assignment for future substitution if it is at the top level.
@@ -265,6 +315,9 @@ pub(crate) fn storage_postprocessor(
         state.variable_map.insert(target.clone(), value.clone());
     }
     if let Some(path) = written_path {
+        if matches!(path, StoragePath::PackedField { .. }) {
+            return Ok(());
+        }
         let hint = state.storage_type_hints.get(path.root()).cloned();
         let ty = storage_type(
             &path,
@@ -375,14 +428,11 @@ mod tests {
         let impl_slot =
             uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
 
-        let mut erc20_stmt = Statement::Return(Expr::StorageAccess(Box::new(
-            StoragePath::Mapping {
-                parent: Box::new(StoragePath::Slot {
-                    slot: Box::new(Expr::Literal(erc20_slot)),
-                }),
+        let mut erc20_stmt =
+            Statement::Return(Expr::StorageAccess(Box::new(StoragePath::Mapping {
+                parent: Box::new(StoragePath::Slot { slot: Box::new(Expr::Literal(erc20_slot)) }),
                 key: Box::new(Expr::identifier("arg0")),
-            },
-        )));
+            })));
         let mut init_stmt = Statement::Return(Expr::StorageAccess(Box::new(StoragePath::Slot {
             slot: Box::new(Expr::Literal(initializable_slot)),
         })));

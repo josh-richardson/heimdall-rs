@@ -45,6 +45,9 @@ pub(crate) struct StorageVariable {
     pub typ: SolidityType,
     pub slot: Option<String>,
     pub is_transient: bool,
+    pub bit_offset: Option<u16>,
+    pub packed_struct:
+        Option<(String, Vec<crate::utils::postprocessors::packed_storage::LayoutField>)>,
 }
 
 pub(crate) async fn build_source(
@@ -389,6 +392,9 @@ fn deduplicated_storage_aliases(
 ) -> HashMap<String, String> {
     let mut getters_by_slot: HashMap<&str, Vec<(&str, &SolidityType, String)>> = HashMap::new();
     for (name, variable) in storage_variables {
+        if variable.bit_offset.is_some() {
+            continue;
+        }
         let Some(slot) = variable.slot.as_deref().filter(|slot| *slot != "unknown") else {
             continue;
         };
@@ -404,7 +410,8 @@ fn deduplicated_storage_aliases(
 
     let mut aliases = HashMap::new();
     for (name, variable) in storage_variables {
-        if !name.starts_with("store_") ||
+        if variable.bit_offset.is_some() ||
+            !name.starts_with("store_") ||
             unique_getter(functions, storage_variables, name).is_some()
         {
             continue;
@@ -470,6 +477,11 @@ fn get_storage_variables(
             let typ = &variable.typ;
             let slot = variable.slot.as_deref().unwrap_or("unknown");
             let slot_kind = if variable.is_transient { "transient" } else { "storage" };
+            let offset = variable
+                .bit_offset
+                .map(|offset| format!(", byte offset: {}", offset / 8))
+                .unwrap_or_default();
+
             if let Some(f) = unique_getter(functions, storage_variables, name) {
                 let name = f
                     .resolved_function
@@ -481,14 +493,16 @@ fn get_storage_variables(
                 return (
                     typ.is_mapping(),
                     U256::from_str(slot).ok(),
-                    format!("{typ} public {name}; // {slot_kind} slot: {slot}"),
+                    variable.bit_offset,
+                    format!("{typ} public {name}; // {slot_kind} slot: {slot}{offset}"),
                 );
             }
 
             (
                 typ.is_mapping(),
                 U256::from_str(slot).ok(),
-                format!("{typ} {name}; // {slot_kind} slot: {slot}"),
+                variable.bit_offset,
+                format!("{typ} {name}; // {slot_kind} slot: {slot}{offset}"),
             )
         })
         .collect::<Vec<_>>();
@@ -496,11 +510,39 @@ fn get_storage_variables(
         a.0.cmp(&b.0)
             .then_with(|| a.1.unwrap_or(U256::MAX).cmp(&b.1.unwrap_or(U256::MAX)))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
     let first_mapping = declarations.iter().position(|(mapping, ..)| *mapping);
     let mut output = Vec::new();
-    for (index, (_, _, declaration)) in declarations.into_iter().enumerate() {
+    let mut structs = storage_variables
+        .values()
+        .filter_map(|variable| variable.packed_struct.as_ref())
+        .collect::<Vec<_>>();
+    structs.sort_unstable_by_key(|(name, _)| name);
+    for (name, fields) in structs {
+        output.push(format!("struct {name} {{"));
+        let mut position = 0;
+        for field in fields {
+            let start = field.slot * 256 + field.offset;
+            while position < start {
+                let padding = (start - position).min(256 - position % 256);
+                output.push(format!("uint{padding} _padding_{};", position / 8));
+                position += padding;
+            }
+            output.push(format!(
+                "{} {}; // slot offset: {}, byte offset: {}",
+                field.ty(),
+                field.member(),
+                field.slot,
+                field.offset / 8
+            ));
+            position = start + field.width;
+        }
+        output.push("}".to_string());
+        output.push(String::new());
+    }
+    for (index, (_, _, _, declaration)) in declarations.into_iter().enumerate() {
         if first_mapping == Some(index) && index > 0 {
             output.push(String::new());
         }
@@ -1005,6 +1047,8 @@ mod tests {
                 typ: SolidityType::Uint(256),
                 slot: Some("0x00".to_string()),
                 is_transient: false,
+                bit_offset: None,
+                packed_struct: None,
             },
         )]);
         assert!(unique_getter(&[first, second], &variables, "store_a").is_none());
@@ -1025,6 +1069,8 @@ mod tests {
                 typ: SolidityType::Uint(256),
                 slot: Some("0x00".to_string()),
                 is_transient: false,
+                bit_offset: None,
+                packed_struct: None,
             },
         )]);
         assert!(is_collapsible_getter(&functions[0], &functions, &variables));
@@ -1043,6 +1089,8 @@ mod tests {
                     },
                     slot: Some("0x03".to_string()),
                     is_transient: false,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
             (
@@ -1051,6 +1099,8 @@ mod tests {
                     typ: SolidityType::String,
                     slot: Some("0x00".to_string()),
                     is_transient: false,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
             (
@@ -1059,6 +1109,8 @@ mod tests {
                     typ: SolidityType::Bool,
                     slot: Some("0x01".to_string()),
                     is_transient: true,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
         ]);
@@ -1096,6 +1148,8 @@ mod tests {
                     typ: SolidityType::Address,
                     slot: Some("0x00".to_string()),
                     is_transient: false,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
             (
@@ -1104,6 +1158,8 @@ mod tests {
                     typ: SolidityType::FixedBytes(32),
                     slot: Some("0x00".to_string()),
                     is_transient: false,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
             (
@@ -1112,6 +1168,8 @@ mod tests {
                     typ: SolidityType::Bool,
                     slot: Some("0x00".to_string()),
                     is_transient: false,
+                    bit_offset: None,
+                    packed_struct: None,
                 },
             ),
         ]);
