@@ -22,7 +22,7 @@ impl RangeMap {
 
     /// Given an offset into memory, returns the associated opcode if it exists
     pub fn get_by_offset(&self, offset: usize) -> Option<WrappedOpcode> {
-        self.0.get(self.find_range(offset).expect("RangeMap::have_range is broken")).cloned()
+        self.find_range(offset).and_then(|range| self.0.get(range)).cloned()
     }
 
     /// Given a range, returns associated opcodes if they exist
@@ -102,7 +102,7 @@ impl RangeMap {
     }
 
     fn find_range(&self, offset: usize) -> Option<&Range<usize>> {
-        self.0.keys().find(|range| range.contains(&offset))
+        self.0.keys().find(|range| range.start <= offset && offset <= range.end)
     }
 
     fn affected_ranges(&self, range: &Range<usize>) -> Vec<Range<usize>> {

@@ -31,6 +31,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -80,6 +81,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -112,6 +114,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -144,6 +147,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -176,6 +180,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -225,6 +230,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -260,6 +266,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -306,6 +313,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -338,6 +346,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");
@@ -476,6 +485,7 @@ mod integration_tests {
             llm_postprocess: false,
             etherscan_api_key: String::from(""),
             hardfork: HardFork::Latest,
+            ..Default::default()
         })
         .await
         .expect("failed to decompile");

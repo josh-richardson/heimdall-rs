@@ -113,7 +113,21 @@ async fn resolved_signatures_preserve_static_array_layout_and_unused_elements() 
                 let parameters = inputs
                     .iter()
                     .enumerate()
-                    .map(|(index, parameter)| format!("{parameter} arg{index}"))
+                    .map(|(index, parameter)| {
+                        let needs_memory = matches!(
+                            parameter,
+                            DynSolType::Bytes |
+                                DynSolType::String |
+                                DynSolType::Array(_) |
+                                DynSolType::FixedArray(_, _) |
+                                DynSolType::Tuple(_)
+                        );
+                        if needs_memory {
+                            format!("{parameter} memory arg{index}")
+                        } else {
+                            format!("{parameter} arg{index}")
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let header = format!("function {}({parameters})", function.name);

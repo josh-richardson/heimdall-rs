@@ -504,17 +504,12 @@ fn get_event_and_error_declarations(
                 let indexed = abi.events.get(&event.name).and_then(|events| {
                     events.iter().find(|candidate| candidate.signature() == event.signature)
                 });
-                let observed_indexed = observation.as_ref().map(|(_, count)| *count).unwrap_or(0);
                 let inputs = event
                     .inputs()
                     .iter()
                     .enumerate()
                     .map(|(index, ty)| {
-                        let is_indexed = indexed
-                            .and_then(|event| event.inputs.get(index))
-                            .map(|input| input.indexed)
-                            .unwrap_or(index < observed_indexed);
-                        if is_indexed {
+                        if indexed.is_some_and(|event| event.inputs[index].indexed) {
                             format!("{ty} indexed")
                         } else {
                             ty.to_string()
@@ -847,7 +842,7 @@ mod tests {
     fn event_and_error_declarations_are_sorted() {
         let mut function = AnalyzedFunction::new("a9059cbb", false);
         function.events = BTreeSet::from([U256::from(0xbb) << 248, U256::from(0xaa) << 248]);
-        function.errors = BTreeSet::from([U256::from(0xdd) << 248, U256::from(0xcc) << 248]);
+        function.errors = BTreeSet::from([U256::from(0xdd000000u64), U256::from(0xcc000000u64)]);
 
         let declarations = get_event_and_error_declarations(
             &[function],
@@ -868,20 +863,20 @@ mod tests {
 
     #[test]
     fn declarations_are_deduplicated_by_unresolved_name() {
-        // error selectors are stored as 4 byte values, so every unresolved error shares the
-        // `CustomError_00000000` name and only the last one is declared
-        let mut function = AnalyzedFunction::new("a9059cbb", false);
-        function.errors = BTreeSet::from([U256::from(0x11), U256::from(0x22)]);
+        let mut first = AnalyzedFunction::new("a9059cbb", false);
+        first.errors = BTreeSet::from([U256::from(0x11), U256::from(0x22)]);
+        let mut second = AnalyzedFunction::new("095ea7b3", false);
+        second.errors = BTreeSet::from([U256::from(0x11)]);
 
         let declarations = get_event_and_error_declarations(
-            &[function],
+            &[first, second],
             &HashMap::new(),
             &HashMap::new(),
             &JsonAbi::new(),
         );
         assert_eq!(
             declarations.iter().map(|d| d.line.clone()).collect::<Vec<_>>(),
-            vec!["error CustomError_00000000();"]
+            vec!["error CustomError_00000011();", "error CustomError_00000022();"]
         );
     }
 

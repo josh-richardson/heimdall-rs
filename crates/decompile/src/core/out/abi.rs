@@ -200,7 +200,7 @@ pub(crate) fn build_abi(
                             internal_type: None,
                             ty: to_abi_string(input),
                             components: to_components(input),
-                            indexed: i < indexed_args,
+                            indexed: false,
                         })
                         .collect(),
                 ),

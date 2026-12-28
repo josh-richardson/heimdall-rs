@@ -1,5 +1,7 @@
 //! Integration tests for string extraction from deployed Ethereum contract bytecode.
 
+#![recursion_limit = "256"]
+
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use serde::Deserialize;
