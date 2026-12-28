@@ -1,8 +1,23 @@
+/// Persistent versions for abstract memory and storage
+pub mod abstract_state;
+
+/// Worklist-based abstract CFG analysis
+pub mod analysis;
+
 /// Known chain IDs for common networks
 pub mod chains;
 
 /// Constants used throughout the VM implementation
 pub mod constants;
+
+/// Shrinking continuation context for abstract CFG analysis
+pub mod context;
+
+/// Dominators, strongly connected components, and natural loops
+pub mod control_flow;
+
+/// Lightweight path predicates for abstract analysis
+pub mod facts;
 
 /// Ethereum hard fork definitions
 pub mod hardfork;
@@ -21,6 +36,12 @@ pub mod program;
 
 /// Stack implementation for the VM
 pub mod stack;
+
+/// Context-sensitive stack SSA and effect lowering
+pub mod ssa;
+
+/// Interned symbolic expressions for abstract analysis
+pub mod symbolic;
 
 /// Storage implementation for contract storage
 pub mod storage;

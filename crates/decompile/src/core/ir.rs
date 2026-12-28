@@ -736,6 +736,16 @@ pub(crate) enum Statement {
         then_body: Vec<Statement>,
         else_body: Vec<Statement>,
     },
+    While {
+        condition: Expr,
+        body: Vec<Statement>,
+    },
+    Assembly(Vec<Statement>),
+    YulBinding {
+        name: String,
+        value: Option<Expr>,
+        declare: bool,
+    },
     Require {
         condition: Expr,
         reason: Option<Expr>,
@@ -781,6 +791,22 @@ impl Statement {
                 condition.visit_mut(visitor);
                 for statement in then_body.iter_mut().chain(else_body.iter_mut()) {
                     statement.visit_exprs_mut(visitor);
+                }
+            }
+            Self::While { condition, body } => {
+                condition.visit_mut(visitor);
+                for statement in body {
+                    statement.visit_exprs_mut(visitor);
+                }
+            }
+            Self::Assembly(body) => {
+                for statement in body {
+                    statement.visit_exprs_mut(visitor);
+                }
+            }
+            Self::YulBinding { value, .. } => {
+                if let Some(value) = value {
+                    value.visit_mut(visitor);
                 }
             }
             Self::Require { condition, reason } => {
@@ -832,6 +858,14 @@ impl Statement {
                 then_body: then_body.into_iter().map(Self::simplify).collect(),
                 else_body: else_body.into_iter().map(Self::simplify).collect(),
             },
+            Self::While { condition, body } => Self::While {
+                condition: condition.simplify(),
+                body: body.into_iter().map(Self::simplify).collect(),
+            },
+            Self::Assembly(body) => Self::Assembly(body.into_iter().map(Self::simplify).collect()),
+            Self::YulBinding { name, value, declare } => {
+                Self::YulBinding { name, value: value.map(Expr::simplify), declare }
+            }
             Self::Require { condition, reason } => Self::Require {
                 condition: condition.simplify(),
                 reason: reason.map(Expr::simplify),
@@ -866,6 +900,29 @@ impl Statement {
     }
 
     pub(crate) fn render_lines(&self, target: RenderTarget) -> Vec<String> {
+        if let Self::While { condition, body } = self {
+            let header = match target {
+                RenderTarget::Solidity => format!("while ({}) {{", condition.render()),
+                RenderTarget::Yul => format!("for {{ }} {} {{ }} {{", condition.render()),
+            };
+            let mut lines = vec![header];
+            lines.extend(body.iter().flat_map(|statement| statement.render_lines(target)));
+            lines.push("}".to_owned());
+            return lines;
+        }
+        if let Self::Assembly(body) = self {
+            let mut lines = Vec::new();
+            if target == RenderTarget::Solidity {
+                lines.push("assembly {".to_owned());
+            }
+            lines.extend(
+                body.iter().flat_map(|statement| statement.render_lines(RenderTarget::Yul)),
+            );
+            if target == RenderTarget::Solidity {
+                lines.push("}".to_owned());
+            }
+            return lines;
+        }
         if let Self::IfElse { condition, then_body, else_body } = self {
             // Yul has no `else`. A switch evaluates the condition once, even when a branch
             // changes memory or storage read by the condition. iszero also handles non-boolean
@@ -898,6 +955,7 @@ impl Statement {
                 format!("if {} {{", condition.render())
             }
             (RenderTarget::Yul, Self::Expression(expr)) => expr.render(),
+            (_, Self::While { .. } | Self::Assembly(_)) => self.render_lines(target).join("\n"),
             (_, statement) => statement.render_solidity(),
         }
     }
@@ -929,6 +987,16 @@ impl Statement {
                 format!("{ty} {} = {};", target.render(), value.render())
             }
             Self::If { condition } => format!("if ({}) {{", condition.render()),
+            Self::While { .. } | Self::Assembly(_) => {
+                self.render_lines(RenderTarget::Solidity).join("\n")
+            }
+            Self::YulBinding { name, value, declare } => {
+                let keyword = if *declare { "let " } else { "" };
+                match value {
+                    Some(value) => format!("{keyword}{name} := {}", value.render()),
+                    None => format!("{keyword}{name}"),
+                }
+            }
             Self::Else => "} else {".to_string(),
             Self::IfElse { .. } => self.render_lines(RenderTarget::Solidity).join("\n"),
             Self::Require { condition, reason } => match reason {

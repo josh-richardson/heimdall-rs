@@ -1,4 +1,5 @@
 pub(crate) mod analyze;
+mod canonical;
 pub(crate) mod control_flow;
 mod event_logs;
 pub(crate) mod ir;
@@ -187,6 +188,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
         debug!("'fallback' has {} unique branches", jumpdest_count);
     }
 
+    let entries = selectors.clone();
     let overall_sym_exec_time = Instant::now();
     for (selector, entry_point) in selectors {
         let start_sym_exec_time = Instant::now();
@@ -399,6 +401,19 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             )
         }))
         .collect::<HashMap<_, _>>();
+
+    if analyzer_type == AnalyzerType::Solidity {
+        let canonical = canonical::CanonicalAnalysis::new(&contract_bytecode, hardfork);
+        for function in &mut analyzed_functions {
+            if let Some(pc) = entries
+                .get(&function.selector)
+                .and_then(|pc| usize::try_from(*pc).ok())
+                .or_else(|| function.fallback.then_some(0))
+            {
+                canonical.recover_function(function, pc);
+            }
+        }
+    }
 
     // construct the abi for the given analyzed functions
     let mut abi = build_abi(&analyzed_functions, &all_resolved_errors, &all_resolved_events)?;

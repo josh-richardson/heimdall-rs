@@ -214,6 +214,95 @@ fn verify_single_run(bytecode: &[u8], expr: &Expr, env: &EvalEnv, run: usize) ->
     }
 }
 
+/// Compares SSA definitions, recorded effects, and final stack against one concrete block visit.
+///
+/// The caller provides a VM already positioned at block entry, including its concrete stack.
+/// Unsupported opcodes produce an inconclusive result, rather than borrowing VM outputs as
+/// expected values and hiding a lifting error.
+#[cfg(test)]
+fn verify_ssa_block(
+    program: &heimdall_vm::core::program::Program,
+    point: &heimdall_vm::core::context::ContextualPoint,
+    ssa: &heimdall_vm::core::ssa::ContextualSsa,
+    vm: &mut VM,
+) -> VerifyOutcome {
+    use heimdall_vm::core::{opcodes, ssa::SsaValue};
+
+    let block = &ssa.blocks[point];
+    let mut values = block
+        .entry_stack
+        .iter()
+        .copied()
+        .zip(vm.stack.stack.iter().map(|frame| frame.value))
+        .collect::<HashMap<_, _>>();
+    for &id in &block.definitions {
+        let value = match ssa.value(id) {
+            Some(SsaValue::Constant(value)) => *value,
+            Some(SsaValue::Operation { opcode, inputs, .. }) => {
+                let args =
+                    inputs.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
+                let evaluated = match (*opcode, args.as_deref()) {
+                    (opcodes::ADD, Some([a, b])) => Some(eval_binary(BinaryOp::Add, *a, *b)),
+                    (opcodes::SUB, Some([a, b])) => Some(eval_binary(BinaryOp::Sub, *a, *b)),
+                    (opcodes::LT, Some([a, b])) => Some(eval_binary(BinaryOp::Lt, *a, *b)),
+                    (opcodes::GT, Some([a, b])) => Some(eval_binary(BinaryOp::Gt, *a, *b)),
+                    (opcodes::EQ, Some([a, b])) => Some(eval_binary(BinaryOp::Eq, *a, *b)),
+                    (opcodes::ISZERO, Some([a])) => Some(u256_bool(a.is_zero())),
+                    _ => None,
+                };
+                let Some(value) = evaluated else {
+                    return VerifyOutcome::Inconclusive {
+                        reason: format!("unsupported SSA opcode {opcode:#x}"),
+                    };
+                };
+                value
+            }
+            _ => return VerifyOutcome::Inconclusive { reason: "SSA definition missing".to_owned() },
+        };
+        values.insert(id, value);
+    }
+    for instruction in program.block_instructions(point.block) {
+        let Ok(run) = vm.step() else {
+            return VerifyOutcome::Inconclusive {
+                reason: format!("VM step failed at pc={:#x}", instruction.pc),
+            };
+        };
+        let observed = &run.last_instruction.inputs;
+        if let Some(effect) = block.effects.iter().find(|effect| effect.pc == instruction.pc) {
+            let expected =
+                effect.inputs.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
+            if expected.as_ref() != Some(observed) {
+                return VerifyOutcome::Mismatch {
+                    reason: format!(
+                        "effect operands differ at pc={:#x}: {expected:?} vs {observed:?}",
+                        instruction.pc
+                    ),
+                };
+            }
+        }
+        if instruction.opcode == opcodes::JUMPI &&
+            block.condition.and_then(|id| values.get(&id)) != observed.get(1)
+        {
+            return VerifyOutcome::Mismatch {
+                reason: format!("branch condition differs at pc={:#x}", instruction.pc),
+            };
+        }
+    }
+
+    let expected =
+        block.exit_stack.iter().map(|id| values.get(id).copied()).collect::<Option<Vec<_>>>();
+    let observed = vm.stack.stack.iter().map(|frame| frame.value).collect::<Vec<_>>();
+    if expected.as_ref() != Some(&observed) {
+        return VerifyOutcome::Mismatch {
+            reason: format!(
+                "exit stack differs at block {:?}: {expected:?} vs {observed:?}",
+                point.block
+            ),
+        };
+    }
+    VerifyOutcome::Agree
+}
+
 fn eval_identifier(name: &str, env: &EvalEnv) -> Result<U256, String> {
     if let Some(local) = env.locals.get(name) {
         return Ok(*local);
@@ -529,5 +618,62 @@ mod tests {
         assert_eq!(report.agreements, 16);
         assert!(report.mismatches.is_empty());
         assert_eq!(report.inconclusive, 0);
+    }
+
+    #[test]
+    fn verifies_loop_header_branch_and_body_write_operands() {
+        use heimdall_vm::core::{
+            context::analyze_contextual,
+            control_flow::analyze_contextual_control_flow,
+            opcodes::{self, WrappedOpcode},
+            program::Program,
+            ssa::build_contextual_ssa,
+            HardFork,
+        };
+
+        // Stack at header is [i]. Test i < 3, then write storage[i] = i and increment i.
+        let code = [
+            opcodes::PUSH0,
+            opcodes::JUMPDEST,
+            opcodes::PUSH1,
+            3,
+            opcodes::DUP2,
+            opcodes::LT,
+            opcodes::PUSH1,
+            10,
+            opcodes::JUMPI,
+            opcodes::STOP,
+            opcodes::JUMPDEST,
+            opcodes::DUP1,
+            opcodes::DUP1,
+            opcodes::SSTORE,
+            opcodes::PUSH1,
+            1,
+            opcodes::ADD,
+            opcodes::PUSH1,
+            1,
+            opcodes::JUMP,
+        ];
+        let program = Program::decode(&code, HardFork::Latest);
+        let cfg = analyze_contextual(&program);
+        let flow = analyze_contextual_control_flow(&cfg);
+        let ssa = build_contextual_ssa(&program, &cfg);
+        let region = flow.natural_loops.first().expect("natural loop");
+        assert_eq!(region.members.len(), 2);
+
+        for point in &region.members {
+            let start = program.blocks[point.block.index()].start_pc;
+            for i in [0u64, 1, 2, 3, 10, u64::MAX] {
+                let mut vm =
+                    VM::new(&code, &[], Address::ZERO, Address::ZERO, Address::ZERO, 0, u128::MAX)
+                        .with_hardfork(HardFork::Latest);
+                vm.instruction = start as u128 + 1;
+                vm.stack.push(U256::from(i), WrappedOpcode::default());
+                assert_eq!(
+                    super::verify_ssa_block(&program, point, &ssa, &mut vm),
+                    VerifyOutcome::Agree
+                );
+            }
+        }
     }
 }

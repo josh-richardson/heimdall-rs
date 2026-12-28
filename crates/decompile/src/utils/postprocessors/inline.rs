@@ -74,7 +74,12 @@ fn statement_assigns(statement: &Statement, predicate: &impl Fn(&str) -> bool) -
     match statement {
         Statement::Assign { target: Expr::Identifier(name), .. } |
         Statement::DeclareAssign { target: Expr::Identifier(name), .. } => predicate(name),
-        Statement::AssemblyAssign { target, .. } => predicate(target),
+        Statement::AssemblyAssign { target, .. } | Statement::YulBinding { name: target, .. } => {
+            predicate(target)
+        }
+        Statement::While { body, .. } | Statement::Assembly(body) => {
+            body.iter().any(|statement| statement_assigns(statement, predicate))
+        }
         Statement::IfElse { then_body, else_body, .. } => {
             then_body.iter().chain(else_body).any(|stmt| statement_assigns(stmt, predicate))
         }

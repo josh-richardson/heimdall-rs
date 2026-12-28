@@ -38,6 +38,22 @@ fn statement_usages(statement: &Statement) -> HashSet<String> {
                 usages.extend(statement_usages(nested));
             }
         }
+        Statement::While { condition, body } => {
+            collect(condition);
+            for nested in body {
+                usages.extend(statement_usages(nested));
+            }
+        }
+        Statement::Assembly(body) => {
+            for nested in body {
+                usages.extend(statement_usages(nested));
+            }
+        }
+        Statement::YulBinding { value, .. } => {
+            if let Some(value) = value {
+                collect(value);
+            }
+        }
         Statement::Require { condition, reason } => {
             collect(condition);
             if let Some(reason) = reason {

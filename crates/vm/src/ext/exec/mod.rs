@@ -41,6 +41,13 @@ pub enum TraceTruncation {
         /// Human-readable error summary.
         reason: String,
     },
+    /// Canonical control flow could not account for every successor.
+    Canonical {
+        /// Zero-based bytecode offset of the affected instruction or block.
+        pc: usize,
+        /// Canonical analysis or structuring diagnostic.
+        reason: String,
+    },
     /// A loop-detection heuristic terminated this branch early.
     LoopCutoff {
         /// Bytecode offset of the `JUMPI` where execution was cut off.
@@ -57,6 +64,7 @@ impl std::fmt::Display for TraceTruncation {
         match self {
             Self::Timeout { pc } => write!(f, "timeout at pc=0x{pc:x}"),
             Self::StepError { pc, reason } => write!(f, "vm error ({reason}) at pc=0x{pc:x}"),
+            Self::Canonical { pc, reason } => write!(f, "{reason} at pc={pc:#x}"),
             Self::LoopCutoff { pc, jumpdest, heuristic } => {
                 write!(f, "loop cutoff ({heuristic}) at pc=0x{pc:x} -> 0x{jumpdest:x}")
             }

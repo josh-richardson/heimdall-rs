@@ -90,6 +90,13 @@ pub(crate) async fn build_source(
         // add the fallback function, if it exists
         if let Some(fallback) = functions.iter().find(|f| f.fallback) {
             source.push(String::from("fallback() external payable {"));
+            source.extend(
+                fallback
+                    .notices
+                    .iter()
+                    .filter(|notice| notice.starts_with("Incomplete decompilation:"))
+                    .map(|notice| format!("// {notice}")),
+            );
             source.extend(fallback.logic.clone());
             source.extend(vec![String::from("}"), String::from("")]);
         }
