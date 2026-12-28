@@ -14,7 +14,12 @@ use heimdall_common::{
 use tracing::debug;
 
 use crate::{
-    core::{analyze::AnalyzerType, postprocess::getter_type_matches, types::SolidityType},
+    core::{
+        analyze::AnalyzerType,
+        ir::{BinaryOp, Expr, Statement},
+        postprocess::getter_type_matches,
+        types::SolidityType,
+    },
     interfaces::AnalyzedFunction,
     utils::constants::{
         DECOMPILED_SOURCE_HEADER_SOL, DECOMPILED_SOURCE_HEADER_YUL, LLM_POSTPROCESSING_PROMPT,
@@ -218,7 +223,12 @@ fn get_function_header(f: &AnalyzedFunction) -> Vec<String> {
             sig.inputs()
                 .iter()
                 .enumerate()
-                .map(|(i, arg)| { format!("{} arg{i}", arg.to_string()) })
+                .map(|(i, arg)| {
+                    format!(
+                        "{} arg{i}",
+                        SolidityType::parse(&arg.to_string()).as_public_parameter()
+                    )
+                })
                 .collect::<Vec<String>>()
                 .join(", "),
             function_modifiers.join(" ")
@@ -236,6 +246,7 @@ fn get_function_header(f: &AnalyzedFunction) -> Vec<String> {
                             .first()
                             .cloned()
                             .unwrap_or(SolidityType::FixedBytes(32))
+                            .as_public_parameter()
                     )
                 })
                 .collect::<Vec<String>>()
@@ -400,6 +411,71 @@ struct Declaration {
     line: String,
 }
 
+fn event_argument_type(expr: &Expr, function: &AnalyzedFunction) -> SolidityType {
+    match expr {
+        Expr::Identifier(name)
+            if matches!(name.as_str(), "msg.sender" | "tx.origin" | "address(this)") =>
+        {
+            SolidityType::Address
+        }
+        Expr::Identifier(name) => name
+            .strip_prefix("arg")
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| function.arguments.get(&index))
+            .and_then(|argument| argument.potential_types().first().cloned())
+            .unwrap_or(SolidityType::FixedBytes(32)),
+        Expr::Cast { ty, .. } => ty.without_location(),
+        Expr::Bool(_) => SolidityType::Bool,
+        Expr::Literal(_) => SolidityType::Uint(256),
+        Expr::StringLiteral(_) => SolidityType::String,
+        Expr::Binary {
+            op:
+                BinaryOp::LogicalAnd |
+                BinaryOp::Lt |
+                BinaryOp::Le |
+                BinaryOp::Gt |
+                BinaryOp::Ge |
+                BinaryOp::Eq |
+                BinaryOp::Ne,
+            ..
+        } => SolidityType::Bool,
+        Expr::Binary { .. } => SolidityType::Uint(256),
+        _ => SolidityType::FixedBytes(32),
+    }
+}
+
+fn find_event_observation<'a>(
+    statements: &'a [Statement],
+    event_name: &str,
+) -> Option<(&'a [Expr], usize)> {
+    statements.iter().find_map(|statement| match statement {
+        Statement::Emit { event, args, indexed_args, .. } if event == event_name => {
+            Some((args.as_slice(), *indexed_args))
+        }
+        Statement::IfElse { then_body, else_body, .. } => {
+            find_event_observation(then_body, event_name)
+                .or_else(|| find_event_observation(else_body, event_name))
+        }
+        _ => None,
+    })
+}
+
+fn observed_event(
+    functions: &[AnalyzedFunction],
+    event_name: &str,
+) -> Option<(Vec<SolidityType>, usize)> {
+    functions.iter().find_map(|function| {
+        find_event_observation(&function.statements, event_name).map(|(args, indexed)| {
+            (args.iter().map(|arg| event_argument_type(arg, function)).collect(), indexed)
+        })
+    })
+}
+
+fn short_selector(value: U256) -> String {
+    let padded = format!("{value:064x}");
+    padded[padded.len() - 8..].to_string()
+}
+
 /// Helper function which will get the event and error declarations for the decompiled source code,
 /// deduplicated by their unresolved name and sorted for deterministic output.
 fn get_event_and_error_declarations(
@@ -418,6 +494,7 @@ fn get_event_and_error_declarations(
             "Event_{}",
             event_selector.to_lower_hex().replacen("0x", "", 1).get(0..8).unwrap_or("00000000")
         );
+        let observation = observed_event(functions, &unresolved_name);
 
         // determine the name of the event
         let (name, inputs) = match all_resolved_logs
@@ -427,12 +504,17 @@ fn get_event_and_error_declarations(
                 let indexed = abi.events.get(&event.name).and_then(|events| {
                     events.iter().find(|candidate| candidate.signature() == event.signature)
                 });
+                let observed_indexed = observation.as_ref().map(|(_, count)| *count).unwrap_or(0);
                 let inputs = event
                     .inputs()
                     .iter()
                     .enumerate()
                     .map(|(index, ty)| {
-                        if indexed.is_some_and(|event| event.inputs[index].indexed) {
+                        let is_indexed = indexed
+                            .and_then(|event| event.inputs.get(index))
+                            .map(|input| input.indexed)
+                            .unwrap_or(index < observed_indexed);
+                        if is_indexed {
                             format!("{ty} indexed")
                         } else {
                             ty.to_string()
@@ -441,7 +523,21 @@ fn get_event_and_error_declarations(
                     .collect();
                 (event.name.clone(), inputs)
             }
-            None => (unresolved_name.clone(), vec![]),
+            None => {
+                let inputs: Vec<String> = observation
+                    .as_ref()
+                    .map(|(types, indexed)| {
+                        types
+                            .iter()
+                            .enumerate()
+                            .map(|(index, ty)| {
+                                format!("{ty}{}", if index < *indexed { " indexed" } else { "" })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (unresolved_name.clone(), inputs)
+            }
         };
 
         declarations.insert(
@@ -458,10 +554,7 @@ fn get_event_and_error_declarations(
     let all_errors =
         functions.iter().flat_map(|f| f.errors.iter().copied()).collect::<BTreeSet<_>>();
     all_errors.iter().for_each(|error_selector| {
-        let unresolved_name = format!(
-            "CustomError_{}",
-            error_selector.to_lower_hex().replacen("0x", "", 1).get(0..8).unwrap_or("00000000")
-        );
+        let unresolved_name = format!("CustomError_{}", short_selector(*error_selector));
 
         // determine the name of the error
         let (name, inputs) = match all_resolved_errors
