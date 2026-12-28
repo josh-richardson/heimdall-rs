@@ -55,10 +55,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_output_default_address() {
-        let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| {
+        let Ok(rpc_url) = std::env::var("RPC_URL") else {
             println!("RPC_URL not set, skipping test");
-            std::process::exit(0);
-        });
+            return;
+        };
 
         let output = "output";
         let target = "0x0000000000000000000000000000000000000001";
@@ -72,32 +72,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_output_default_local() {
-        let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| {
-            println!("RPC_URL not set, skipping test");
-            std::process::exit(0);
-        });
-
         let output = "output";
         let target =
             "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000";
         let filename = "cfg.dot";
 
-        let path = build_output_path(output, target, &rpc_url, filename).await;
+        let path = build_output_path(output, target, "", filename).await;
         assert!(path.expect("failed to build output path").ends_with("/output/local/cfg.dot"));
     }
 
     #[tokio::test]
     async fn test_output_specified() {
-        let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| {
-            println!("RPC_URL not set, skipping test");
-            std::process::exit(0);
-        });
-
         let output = "/some_dir";
         let target = "0x0000000000000000000000000000000000000001";
         let filename = "cfg.dot";
 
-        let path = build_output_path(output, target, &rpc_url, filename).await;
+        let path = build_output_path(output, target, "", filename).await;
         assert_eq!(path.expect("failed to build output path"), "/some_dir/cfg.dot".to_string());
     }
 }

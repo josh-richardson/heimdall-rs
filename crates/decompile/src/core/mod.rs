@@ -503,6 +503,28 @@ mod tests {
     use crate::{DecompilerArgsBuilder, HardFork};
 
     #[tokio::test]
+    async fn renders_a_checksummed_push32_address_constant() {
+        let address: alloy::primitives::Address =
+            "0x7a250d5630b4cf539739df2c5dacb4c659f2488d".parse().unwrap();
+        let bytecode = format!(
+            "60003560e01c631122334414601057005b7f{:0>64}5f5260205ff3",
+            alloy::hex::encode(address),
+        );
+        let result = decompile(
+            DecompilerArgsBuilder::new()
+                .target(bytecode)
+                .skip_resolving(true)
+                .include_solidity(true)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.report["constants"][0]["type"], "address");
+        assert_eq!(result.report["constants"][0]["value"], address.to_checksum(None));
+    }
+
+    #[tokio::test]
     async fn reports_repeatable_verification_for_lifted_blocks() {
         // Store calldata[4] + 7 to slot 0.
         let args = DecompilerArgsBuilder::new()

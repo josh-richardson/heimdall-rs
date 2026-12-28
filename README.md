@@ -44,6 +44,16 @@ After compilation, the `heimdall` command will be available to use from a new te
 
 _Having trouble? Check out the [Troubleshooting](https://jbecker.dev/r/heimdall-rs/wiki/troubleshooting) section in the wiki._
 
+### Structured decompiler output
+
+`heimdall decompile bytecode.hex --json --skip-resolving` writes one JSON document to
+stdout. Pass `--output DIR` to save it as `decompiled.json`. The document includes
+`schema_version`, per-function status, exact-PC diagnostics, verification counts, storage
+layout, ABI, and source. Storage widths are in bits and offsets are in bytes.
+
+Pass `--follow-proxies` to discover proxy metadata and analyze the implementation when
+available. Provide `--rpc-url` for on-chain implementation and facet lookups.
+
 ## Documentation
 
 Documentation for all of heimdall-rs is available in the [wiki](https://jbecker.dev/r/heimdall-rs/wiki).
