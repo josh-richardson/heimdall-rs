@@ -754,6 +754,8 @@ pub(crate) enum Statement {
         condition: Expr,
         body: Vec<Statement>,
     },
+    Break,
+    Continue,
     Assembly(Vec<Statement>),
     YulBinding {
         name: String,
@@ -854,7 +856,7 @@ impl Statement {
                     value.visit_mut(visitor);
                 }
             }
-            Self::Else | Self::Noop | Self::CloseBlock => {}
+            Self::Else | Self::Noop | Self::CloseBlock | Self::Break | Self::Continue => {}
         }
     }
 
@@ -969,6 +971,8 @@ impl Statement {
                 format!("if {} {{", condition.render())
             }
             (RenderTarget::Yul, Self::Expression(expr)) => expr.render(),
+            (RenderTarget::Yul, Self::Break) => "break".to_owned(),
+            (RenderTarget::Yul, Self::Continue) => "continue".to_owned(),
             (_, Self::While { .. } | Self::Assembly(_)) => self.render_lines(target).join("\n"),
             (_, statement) => statement.render_solidity(),
         }
@@ -1001,6 +1005,8 @@ impl Statement {
                 format!("{ty} {} = {};", target.render(), value.render())
             }
             Self::If { condition } => format!("if ({}) {{", condition.render()),
+            Self::Break => "break;".to_owned(),
+            Self::Continue => "continue;".to_owned(),
             Self::While { .. } | Self::Assembly(_) => {
                 self.render_lines(RenderTarget::Solidity).join("\n")
             }

@@ -534,7 +534,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<Statement>, String> {
         if let Some(region) = active {
             if target == &region.info.header {
-                return Ok(vec![raw("continue")]);
+                return Ok(vec![Statement::Continue]);
             }
             if let Some(&index) = region.exits.get(target) {
                 let mut lines = Vec::new();
@@ -545,7 +545,7 @@ impl<'a> Lowerer<'a> {
                         false,
                     ));
                 }
-                lines.push(raw("break"));
+                lines.push(Statement::Break);
                 return Ok(lines);
             }
         }

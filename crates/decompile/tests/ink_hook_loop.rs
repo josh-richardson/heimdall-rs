@@ -39,3 +39,32 @@ async fn recovers_register_loop_and_wallet_storage_write() {
     assert!(!register_docs.contains("Incomplete decompilation"), "{register_docs}");
     assert!(!function.contains("loop cutoff"), "{function}");
 }
+
+#[tokio::test]
+async fn recovers_swap_router_multicall_delegatecall_loop() {
+    let source = decompile(
+        DecompilerArgsBuilder::new()
+            .target(
+                include_str!("testdata/benchmarks/uniswap-v3-swap-router.hex").trim().to_owned(),
+            )
+            .skip_resolving(true)
+            .include_solidity(true)
+            .build()
+            .unwrap(),
+    )
+    .await
+    .expect("decompile SwapRouter")
+    .source
+    .expect("Solidity source");
+    let (header, function) =
+        source.split_once("function Unresolved_ac9650d8").expect("multicall selector");
+    let function = function.split("/// @custom:selector").next().unwrap();
+    let multicall_docs = header.rsplit("/// @custom:selector").next().unwrap();
+    let (_, loop_body) = function
+        .split_once("Natural loop at pc=0xaa9")
+        .and_then(|(_, region)| region.split_once("for { }"))
+        .expect("structured multicall loop");
+    assert!(loop_body.contains("delegatecall("), "{function}");
+    assert!(loop_body.contains("continue"), "{function}");
+    assert!(!multicall_docs.contains("Incomplete decompilation"), "{multicall_docs}");
+}
