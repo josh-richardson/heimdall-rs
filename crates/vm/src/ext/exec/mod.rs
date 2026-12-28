@@ -238,6 +238,7 @@ impl VM {
             &mut DecoderProgress::default(),
             &timeout,
             &mut root_truncations,
+            0,
         )? {
             Some(trace) => trace,
             None => {
@@ -281,6 +282,7 @@ impl VM {
             &mut DecoderProgress::default(),
             &timeout,
             &mut root_truncations,
+            0,
         )? {
             Some(trace) => trace,
             None => {
@@ -305,7 +307,18 @@ impl VM {
         decoder_progress: &mut DecoderProgress,
         timeout_at: &Instant,
         parent_truncations: &mut Vec<TraceTruncation>,
+        depth: usize,
     ) -> Result<Option<VMTrace>> {
+        const MAX_BRANCH_DEPTH: usize = 64;
+        if depth >= MAX_BRANCH_DEPTH {
+            parent_truncations.push(TraceTruncation::LoopCutoff {
+                pc: self.instruction,
+                jumpdest: U256::ZERO,
+                heuristic: "max_branch_depth",
+            });
+            return Ok(None);
+        }
+
         let vm = self;
 
         // create a new VMTrace object
@@ -605,6 +618,7 @@ impl VM {
                         decoder_progress,
                         timeout_at,
                         &mut vm_trace.truncations,
+                        depth + 1,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -621,6 +635,7 @@ impl VM {
                         decoder_progress,
                         timeout_at,
                         &mut vm_trace.truncations,
+                        depth + 1,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -640,6 +655,7 @@ impl VM {
                         decoder_progress,
                         timeout_at,
                         &mut vm_trace.truncations,
+                        depth + 1,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -656,6 +672,7 @@ impl VM {
                         decoder_progress,
                         timeout_at,
                         &mut vm_trace.truncations,
+                        depth + 1,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}

@@ -89,13 +89,13 @@ async fn solidity_require_preserves_the_passing_condition_and_reason() {
 async fn yul_branch_reconstruction_preserves_argument_mask_inference() {
     // The three two-array decoders bound each tail by offset + 32 + length * 32.
     // Their address/bool/bytes4 masks apply to tail elements, not top-level arguments.
-    // The complex 3334e663 decoder currently reaches an array and a scalar address;
-    // its remaining nested decoding is outside this regression's coverage.
+    // The complex 3334e663 decoder reaches all six top-level arguments once shared
+    // continuation contexts and deeper linear expressions are preserved.
     // d9c45357 has one byte-length tail (length * 1); its nested abi.decode reads
     // must not become additional top-level arguments.
     let expected_inputs = [
         ("33320de3", vec!["uint256[]", "uint256[]"]),
-        ("3334e663", vec!["uint256[]", "address"]),
+        ("3334e663", vec!["uint256[]", "address", "address", "address", "uint256", "bytes"]),
         ("3d4a345c", vec!["uint256[]", "uint256[]"]),
         ("bf298c34", vec!["uint256[]", "uint256[]"]),
         ("d9c45357", vec!["bytes"]),
