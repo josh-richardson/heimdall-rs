@@ -42,7 +42,7 @@ pub(crate) enum Subcommands {
     Strings(StringsArgs),
 
     #[clap(name = "decompile", about = "Decompile EVM bytecode to Solidity")]
-    Decompile(DecompilerArgs),
+    Decompile(DecompileCommand),
 
     #[clap(name = "cfg", about = "Generate a visual control flow graph for EVM bytecode")]
     Cfg(CfgArgs),
@@ -64,6 +64,16 @@ pub(crate) enum Subcommands {
         about = "Detailed inspection of Ethereum transactions, including calldata & trace decoding, log visualization, and more"
     )]
     Inspect(InspectArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DecompileCommand {
+    #[clap(flatten)]
+    pub args: DecompilerArgs,
+
+    /// Emit one structured JSON document to stdout or the specified output directory.
+    #[clap(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

@@ -65,6 +65,8 @@ pub struct DecompileResult {
     pub abi_with_details: serde_json::Value,
     /// Per-function differential verification coverage, keyed by selector.
     pub verification: BTreeMap<String, verify::VerifyReport>,
+    /// Versioned machine-readable analysis, including function status and source.
+    pub report: serde_json::Value,
 }
 
 /// Decompiles EVM bytecode into higher-level Solidity-like code
@@ -457,7 +459,13 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
 
     debug!("decompilation took {:?}", start_time.elapsed());
 
-    Ok(DecompileResult { source, abi, abi_with_details, verification })
+    let report = out::report::build_report(
+        &analyzed_functions,
+        &storage_variables,
+        &abi,
+        source.as_deref(),
+    )?;
+    Ok(DecompileResult { source, abi, abi_with_details, verification, report })
 }
 
 #[cfg(test)]

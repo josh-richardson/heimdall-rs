@@ -22,17 +22,68 @@ use heimdall_config::{config, Configuration};
 use heimdall_core::{
     heimdall_cfg::cfg,
     heimdall_decoder::decode,
-    heimdall_decompiler::decompile,
+    heimdall_decompiler::{decompile, DecompilerArgs},
     heimdall_disassembler::disassemble,
     heimdall_dump::dump,
     heimdall_inspect::inspect,
     heimdall_strings::{strings, Error as StringsError},
 };
 
+async fn decompile_json(mut args: DecompilerArgs) -> Result<()> {
+    // JSON stdout stays free of pager output, version checks, and logging.
+    args.default = true;
+    if !args.include_yul {
+        args.include_solidity = true;
+    }
+    if (args.rpc_url.is_empty() &&
+        (args.target.parse::<Address>().is_ok() ||
+            args.target.ends_with(".eth") ||
+            args.indexed_log_check)) ||
+        (args.llm_postprocess && (args.openrouter_api_key.is_empty() || args.model.is_empty()))
+    {
+        let config = Configuration::load()?;
+        if args.rpc_url.is_empty() {
+            args.rpc_url = config.rpc_url;
+        }
+        if args.openrouter_api_key.is_empty() {
+            args.openrouter_api_key = config.openrouter_api_key;
+        }
+        if args.model.is_empty() {
+            args.model = config.openrouter_model;
+        }
+        if args.etherscan_api_key.is_empty() {
+            args.etherscan_api_key = config.etherscan_api_key;
+        }
+    }
+
+    let result = decompile(args.clone()).await?;
+    if matches!(args.output.as_str(), "output" | "print") {
+        let mut output = BufWriter::new(io::stdout().lock());
+        serde_json::to_writer_pretty(&mut output, &result.report)?;
+        writeln!(output)?;
+        output.flush()?;
+    } else {
+        let filename = if args.name.is_empty() {
+            "decompiled.json".to_string()
+        } else {
+            format!("{}-decompiled.json", args.name)
+        };
+        let path = build_output_path(&args.output, &args.target, &args.rpc_url, &filename).await?;
+        write_file(&path, &serde_json::to_string_pretty(&result.report)?)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::large_stack_frames)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Arguments::parse();
+
+    if let Subcommands::Decompile(command) = &mut args.sub {
+        if command.json {
+            return decompile_json(command.args.clone()).await;
+        }
+    }
 
     // setup logging
     let _ = args.logs.init_tracing();
@@ -101,7 +152,8 @@ async fn main() -> Result<()> {
             }
         }
 
-        Subcommands::Decompile(mut cmd) => {
+        Subcommands::Decompile(command) => {
+            let mut cmd = command.args;
             // if the user has not specified a rpc url, use the default
             if cmd.rpc_url.as_str() == "" {
                 cmd.rpc_url = configuration.rpc_url;

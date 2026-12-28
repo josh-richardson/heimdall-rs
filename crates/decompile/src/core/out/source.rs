@@ -112,22 +112,7 @@ pub(crate) async fn build_source(
         !f.fallback &&
             (analyzer_type == AnalyzerType::Yul || (!collapsible_getter && !standalone_constant))
     }) {
-        let mut function_source = Vec::new();
-
-        // get the function header
-        function_source.extend(get_function_header(f));
-        function_source.extend(f.logic.clone());
-        if analyzer_type == AnalyzerType::Solidity && !f.truncations.is_empty() {
-            for truncation in &f.truncations {
-                function_source.push(format!("// WARNING: incomplete decompilation ({truncation})"));
-            }
-        }
-        function_source.push("}".to_string());
-
-        let imbalance = get_indentation_imbalance(&function_source);
-        function_source.extend(vec!["}".to_string(); imbalance as usize]);
-
-        source.extend(function_source);
+        source.extend(function_source_lines(f));
     }
 
     if analyzer_type == AnalyzerType::Yul {
@@ -211,6 +196,31 @@ fn get_source_header(analyzer_type: &AnalyzerType) -> Vec<String> {
             .collect(),
         _ => vec![],
     }
+}
+
+pub(super) fn function_source_lines(function: &AnalyzedFunction) -> Vec<String> {
+    let mut source = if function.fallback {
+        let header = match function.analyzer_type {
+            AnalyzerType::Yul => "default {",
+            _ => "fallback() external payable {",
+        };
+        vec![header.to_string()]
+    } else {
+        get_function_header(function)
+    };
+    source.extend(function.logic.iter().cloned());
+    if function.analyzer_type == AnalyzerType::Solidity {
+        source.extend(
+            function
+                .truncations
+                .iter()
+                .map(|truncation| format!("// WARNING: incomplete decompilation ({truncation})")),
+        );
+    }
+    source.push("}".to_string());
+    let imbalance = get_indentation_imbalance(&source);
+    source.extend(vec!["}".to_string(); imbalance as usize]);
+    source
 }
 
 /// Helper function which will get the function header/signature for a given [`AnalyzedFunction`].
@@ -317,7 +327,7 @@ fn get_function_header(f: &AnalyzedFunction) -> Vec<String> {
     }
 }
 
-fn unique_getter<'a>(
+pub(super) fn unique_getter<'a>(
     functions: &'a [AnalyzedFunction],
     storage_variables: &HashMap<String, StorageVariable>,
     storage_name: &str,
@@ -386,7 +396,7 @@ fn is_compatible_scalar_alias(alias_ty: &SolidityType, canonical_ty: &SolidityTy
 
 /// Maps redundant non-getter `store_*` variables to the resolved name of a unique collapsed
 /// public getter sharing the exact same physical storage slot and a compatible scalar type.
-fn deduplicated_storage_aliases(
+pub(super) fn deduplicated_storage_aliases(
     storage_variables: &HashMap<String, StorageVariable>,
     functions: &[AnalyzedFunction],
 ) -> HashMap<String, String> {
@@ -439,7 +449,7 @@ fn is_ident_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn replace_identifier(source: &str, from: &str, to: &str) -> String {
+pub(super) fn replace_identifier(source: &str, from: &str, to: &str) -> String {
     if from.is_empty() || from == to {
         return source.to_string();
     }
@@ -731,7 +741,7 @@ fn get_event_and_error_declarations(
 }
 
 /// Helper function which will indent the source code.
-fn indent_source(source: &mut [String]) {
+pub(super) fn indent_source(source: &mut [String]) {
     let mut indentation_level = 0;
     for line in source.iter_mut() {
         if line.trim().starts_with('}') {
