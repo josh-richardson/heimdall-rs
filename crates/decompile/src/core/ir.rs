@@ -318,6 +318,9 @@ impl Expr {
             opcodes::TLOAD => Self::index("transient", input(0)),
             opcodes::MLOAD => Self::index("memory", input(0)),
             opcodes::MSIZE => Self::identifier("memory.length"),
+            opcodes::CALL | opcodes::STATICCALL if opcode.solidify() == "success" => {
+                Self::identifier("success")
+            }
             opcodes::RETURNDATASIZE => Self::identifier("ret0.length"),
             opcodes::SHA3 => Self::Keccak {
                 offset: Box::new(input(0)),
@@ -693,6 +696,18 @@ impl Expr {
             },
             Self::StorageAccess(path) => format!("storage[{}]", path.render_slot()),
             Self::Cast { ty, value } => format!("{ty}({})", value.render()),
+            Self::Call { callee, args } if callee == super::typed_calls::RESULT_WORD => {
+                format!("mload({})", args[1].render())
+            }
+            Self::Call { callee, args } if callee.starts_with("IERC20.") => {
+                let (address, args) = args.split_first().expect("typed calls include an address");
+                let method = &callee["IERC20.".len()..];
+                format!(
+                    "IERC20({}).{method}({})",
+                    address.render(),
+                    args.iter().map(Self::render).collect::<Vec<_>>().join(", ")
+                )
+            }
             Self::Call { callee, args } => format!(
                 "{callee}({})",
                 args.iter().map(Self::render).collect::<Vec<_>>().join(", ")
@@ -776,6 +791,7 @@ pub(crate) enum Statement {
         comment: Option<String>,
     },
     ExternalCall {
+        abi: Option<super::typed_calls::AbiCall>,
         address: Expr,
         function: String,
         args: Vec<Expr>,
@@ -894,8 +910,9 @@ impl Statement {
                 indexed_args,
                 comment,
             },
-            Self::ExternalCall { address, function, args, gas, value, comment } => {
+            Self::ExternalCall { abi, address, function, args, gas, value, comment } => {
                 Self::ExternalCall {
+                    abi,
                     address: address.simplify(),
                     function,
                     args: args.into_iter().map(Expr::simplify).collect(),
@@ -1020,11 +1037,18 @@ impl Statement {
             Self::Else => "} else {".to_string(),
             Self::IfElse { .. } => self.render_lines(RenderTarget::Solidity).join("\n"),
             Self::Require { condition, reason } => match reason {
+                Some(Expr::Call { callee, .. }) if callee == super::typed_calls::BUBBLE => format!(
+                    "if (!({})) {{ assembly {{ revert(add(ret0, 0x20), mload(ret0)) }} }}",
+                    condition.render()
+                ),
                 Some(reason) => format!("require({}, {});", condition.render(), reason.render()),
                 None => format!("require({});", condition.render()),
             },
             Self::Return(value) => format!("return {};", value.render()),
             Self::Revert(reason) => match reason {
+                Some(Expr::Call { callee, .. }) if callee == super::typed_calls::BUBBLE => {
+                    "assembly { revert(add(ret0, 0x20), mload(ret0)) }".to_owned()
+                }
                 Some(reason @ Expr::Call { .. }) => format!("revert {};", reason.render()),
                 Some(reason) => format!("revert({});", reason.render()),
                 None => "revert();".to_string(),
@@ -1040,8 +1064,8 @@ impl Statement {
                 }
                 output
             }
-            Self::ExternalCall { address, function, args, gas, value, comment } => {
-                if function == "transfer" {
+            Self::ExternalCall { address, function, args, gas, value, comment, .. } => {
+                if function == "transfer" && comment.is_none() {
                     let amount = args.first().map(Expr::render).unwrap_or_else(|| "0".to_string());
                     return format!("payable(address({})).transfer({amount});", address.render());
                 }
@@ -1189,6 +1213,7 @@ mod tests {
     #[test]
     fn renders_structured_external_call() {
         let statement = Statement::ExternalCall {
+            abi: None,
             address: Expr::identifier("target"),
             function: "foo".to_string(),
             args: vec![Expr::identifier("arg0")],
@@ -1245,6 +1270,7 @@ mod tests {
     #[test]
     fn renders_value_transfer() {
         let statement = Statement::ExternalCall {
+            abi: None,
             address: Expr::identifier("recipient"),
             function: "transfer".to_string(),
             args: vec![Expr::identifier("amount")],

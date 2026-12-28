@@ -165,6 +165,17 @@ pub(crate) fn solidity_heuristic<'a>(
 
             // REVERT
             0xfd => {
+                let forwarded = analyzer_state.trace_memory.as_ref().and_then(|memory| {
+                    memory.bubble_revert(
+                        &instruction.input_operations[0],
+                        &instruction.input_operations[1],
+                    )
+                });
+                if let Some(reason) = forwarded {
+                    function.push_statement(Statement::Revert(Some(reason)));
+                    return Ok(());
+                }
+
                 // Safely convert U256 to usize
                 let offset: usize = instruction.inputs[0].try_into().unwrap_or(0);
                 let size: usize = instruction.inputs[1].try_into().unwrap_or(0);

@@ -220,7 +220,7 @@ fn push_require(output: &mut Vec<Statement>, condition: Expr, reason: Option<Exp
     if is_success_identifier(&condition) &&
         matches!(
             output.last(),
-            Some(Statement::ExternalCall { function, .. }) if function == "transfer"
+            Some(Statement::ExternalCall { function, comment: None, .. }) if function == "transfer"
         )
     {
         return;
@@ -280,7 +280,7 @@ fn simplify_block(block: Vec<Statement>) -> Vec<Statement> {
                 Statement::Require { condition, .. } if is_success_identifier(condition)
             ) && matches!(
                 output.last(),
-                Some(Statement::ExternalCall { function, .. }) if function == "transfer"
+                Some(Statement::ExternalCall { function, comment: None, .. }) if function == "transfer"
             );
             let is_terminating = terminating(&statement);
             if !matches!(statement, Statement::Noop) &&

@@ -317,6 +317,11 @@ pub(crate) fn argument_heuristic<'a>(
                                 },
                                 None => span.packed(),
                             },
+                            None if memory.address(size_op) == Some(32) &&
+                                memory.return_word(offset_op).is_some() =>
+                            {
+                                memory.return_word(offset_op).expect("checked return word")
+                            }
                             None => {
                                 let offset = memory.expr(offset_op);
                                 Expr::slice(

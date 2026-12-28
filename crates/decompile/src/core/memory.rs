@@ -158,6 +158,11 @@ pub(crate) struct TraceMemory {
     /// Cloning WrappedOpcode shares its inner Arc. Each executed MLOAD/SHA3
     /// has a fresh first operand Arc, even when its offset expression repeats.
     results: BTreeMap<(u8, usize), (WrappedOpcode, Expr)>,
+    /// Return buffer written by the only call seen on this path.
+    return_word: Option<(Address, u128)>,
+    /// Full return-data copy whose bytes can be forwarded by REVERT.
+    revert_data: Option<(Address, u128)>,
+    returndata_seen: bool,
 }
 
 fn capture_key(operation: &WrappedOpcode) -> Option<(u8, usize)> {
@@ -387,10 +392,45 @@ impl TraceMemory {
         )
     }
 
+    pub(crate) fn return_word(&self, offset: &WrappedOpcode) -> Option<Expr> {
+        let (start, pc) = self.return_word?;
+        if self.resolve_address(offset)? != start {
+            return None;
+        }
+        Some(Expr::Call {
+            callee: super::typed_calls::RESULT_WORD.to_owned(),
+            args: vec![Expr::Literal(U256::from(pc)), self.expr(offset)],
+        })
+    }
+
+    pub(crate) fn bubble_revert(
+        &self,
+        offset: &WrappedOpcode,
+        size: &WrappedOpcode,
+    ) -> Option<Expr> {
+        let (start, pc) = self.revert_data?;
+        if self.resolve_address(offset)? != start || size.opcode != opcodes::RETURNDATASIZE {
+            return None;
+        }
+        Some(Expr::Call {
+            callee: super::typed_calls::BUBBLE.to_owned(),
+            args: vec![Expr::Literal(U256::from(pc))],
+        })
+    }
+
     fn clobber(&mut self, offset: Option<Address>, size: Option<u64>) {
         if size == Some(0) {
             return;
         }
+        // The entire copy is required for bubbling. Its length is unknown.
+        self.revert_data = None;
+        self.return_word = self.return_word.filter(|(word, _)| {
+            offset.zip(size).is_some_and(|(start, size)| {
+                start.base == word.base &&
+                    (start.offset.saturating_add(size) <= word.offset ||
+                        word.offset.saturating_add(32) <= start.offset)
+            })
+        });
         if Self::may_overlap_allocator(offset, size) {
             self.allocator = None;
         }
@@ -487,10 +527,10 @@ impl TraceMemory {
                     }
                     Some(value.unwrap_or_else(|| {
                         self.record_opaque_read(offset, Some(32));
-                        Expr::Call {
+                        self.return_word(&inputs[0]).unwrap_or_else(|| Expr::Call {
                             callee: "mload".to_string(),
                             args: vec![self.expr(&inputs[0])],
-                        }
+                        })
                     }))
                 } else {
                     let span = inputs
@@ -549,12 +589,39 @@ impl TraceMemory {
                     }
                 }
             }
-            CALLDATACOPY | CODECOPY | RETURNDATACOPY => {
-                self.clobber(address(self, 0), size(self, 2))
+            RETURNDATACOPY => {
+                let destination = address(self, 0);
+                let current_call = self.return_word.map(|(_, pc)| pc);
+                self.clobber(destination, size(self, 2));
+                if size(self, 1) == Some(0) && inputs[2].opcode == RETURNDATASIZE {
+                    self.revert_data = destination.zip(current_call);
+                }
             }
+            CALLDATACOPY | CODECOPY => self.clobber(address(self, 0), size(self, 2)),
             EXTCODECOPY => self.clobber(address(self, 1), size(self, 3)),
-            CALL | CALLCODE => self.clobber(address(self, 5), size(self, 6)),
-            DELEGATECALL | STATICCALL => self.clobber(address(self, 4), size(self, 5)),
+            CALL | CALLCODE | DELEGATECALL | STATICCALL => {
+                let output_index =
+                    if matches!(instruction.opcode, CALL | CALLCODE) { 5 } else { 4 };
+                let destination = address(self, output_index);
+                let size = size(self, output_index + 1);
+                self.clobber(destination, size);
+                self.return_word = if !self.returndata_seen &&
+                    size == Some(32) &&
+                    matches!(instruction.opcode, CALL | STATICCALL)
+                {
+                    destination.map(|start| (start, instruction.instruction))
+                } else {
+                    None
+                };
+                self.returndata_seen = true;
+                self.revert_data = None;
+            }
+            CREATE | CREATE2 => {
+                self.returndata_seen = true;
+                self.return_word = None;
+                self.revert_data = None;
+            }
+            RETURNDATASIZE => self.returndata_seen = true,
             _ => {}
         }
     }

@@ -12,6 +12,8 @@ use heimdall_vm::{
 use crate::core::{
     analyze::AnalyzerType,
     ir::{RenderTarget, Statement},
+    semantic::SemanticModifier,
+    typed_calls::Erc20Method,
     types::SolidityType,
     verify::VerifyReport,
 };
@@ -64,6 +66,11 @@ pub(crate) struct AnalyzedFunction {
 
     /// Whether a low-level listing replaced the recovered high-level body.
     pub assembly_fallback: bool,
+    /// Modifiers recovered from equivalent guards in multiple functions.
+    pub semantic_modifiers: Vec<SemanticModifier>,
+
+    /// Typed interface methods used by the rendered function.
+    pub interface_methods: BTreeSet<Erc20Method>,
 
     /// modifiers
     pub pure: bool,
@@ -143,6 +150,8 @@ impl AnalyzedFunction {
             truncations: Vec::new(),
             verification: VerifyReport::default(),
             assembly_fallback: false,
+            semantic_modifiers: Vec::new(),
+            interface_methods: BTreeSet::new(),
             pure: true,
             view: true,
             payable: true,

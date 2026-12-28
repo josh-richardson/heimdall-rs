@@ -16,7 +16,7 @@ use tracing::debug;
 use crate::{
     core::{
         analyze::AnalyzerType,
-        ir::{BinaryOp, Expr, Statement},
+        ir::{BinaryOp, Expr, RenderTarget, Statement},
         postprocess::getter_type_matches,
         types::SolidityType,
     },
@@ -74,8 +74,18 @@ pub(crate) async fn build_source(
     // write the header to the output file
     source.extend(get_source_header(&analyzer_type));
 
-    // add storage variables
     if analyzer_type == AnalyzerType::Solidity {
+        let interface_methods = functions
+            .iter()
+            .flat_map(|function| function.interface_methods.iter().copied())
+            .collect::<BTreeSet<_>>();
+        if !interface_methods.is_empty() {
+            let interface = std::iter::once("interface IERC20 {".to_owned())
+                .chain(interface_methods.into_iter().map(|method| method.declaration().to_owned()))
+                .chain(["}".to_owned(), String::new()]);
+            // Place declarations after the pragma and before the contract's NatSpec.
+            source.splice(3..3, interface);
+        }
         source.extend(get_constants(functions));
     }
 
@@ -89,6 +99,25 @@ pub(crate) async fn build_source(
         get_event_and_error_declarations(functions, all_resolved_errors, all_resolved_logs, abi);
     if analyzer_type == AnalyzerType::Solidity {
         source.extend(declarations.iter().map(|declaration| declaration.line.clone()));
+
+        let mut modifiers = functions
+            .iter()
+            .flat_map(|function| function.semantic_modifiers.iter())
+            .collect::<Vec<_>>();
+        modifiers.sort_unstable_by_key(|modifier| modifier.name);
+        modifiers.dedup_by_key(|modifier| modifier.name);
+        for modifier in modifiers {
+            source.push(String::new());
+            source.push(format!("modifier {}() {{", modifier.name));
+            source.extend(
+                modifier.before.iter().flat_map(|stmt| stmt.render_lines(RenderTarget::Solidity)),
+            );
+            source.push("_;".to_owned());
+            source.extend(
+                modifier.after.iter().flat_map(|stmt| stmt.render_lines(RenderTarget::Solidity)),
+            );
+            source.push("}".to_owned());
+        }
 
         // add the fallback function, if it exists
         if let Some(fallback) = functions.iter().find(|f| f.fallback) {
@@ -242,6 +271,7 @@ fn get_function_header(f: &AnalyzedFunction) -> Vec<String> {
     if let Some(state_mutability) = state_mutability.as_str() {
         function_modifiers.push(state_mutability.to_owned());
     }
+    function_modifiers.extend(f.semantic_modifiers.iter().map(|modifier| modifier.name.to_owned()));
     if let Some(returns) = f.returns.as_ref() {
         function_modifiers.push(format!("returns ({returns})"));
     }

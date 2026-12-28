@@ -8,7 +8,9 @@ pub(crate) mod out;
 pub(crate) mod postprocess;
 mod proxy;
 pub(crate) mod resolve;
+pub(crate) mod semantic;
 pub(crate) mod types;
+pub(crate) mod typed_calls;
 pub(crate) mod verify;
 
 use alloy::primitives::Address;
@@ -413,7 +415,7 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
         })
         .collect::<HashMap<String, String>>();
     let last_state = states.last();
-    let storage_variables = states
+    let mut storage_variables = states
         .iter()
         .flat_map(|state| state.storage_type_map.iter())
         .map(|(name, typ)| {
@@ -460,6 +462,9 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
         .iter()
         .map(|function| (function.selector.clone(), function.verification.clone()))
         .collect();
+
+    semantic::recover_roles(&mut analyzed_functions, &mut storage_variables);
+    typed_calls::recover_calls(&mut analyzed_functions);
 
     // construct the abi for the given analyzed functions
     let mut abi = build_abi(&analyzed_functions, &all_resolved_errors, &all_resolved_events)?;

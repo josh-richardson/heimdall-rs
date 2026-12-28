@@ -17,6 +17,7 @@ use crate::{
     core::{
         analyze::AnalyzerState,
         ir::{BinaryOp, Expr, Statement},
+        typed_calls::AbiCall,
     },
     interfaces::AnalyzedFunction,
     utils::precompile::decode_precompile,
@@ -72,7 +73,7 @@ fn symbolic_call_data(
     instruction: &heimdall_vm::core::vm::Instruction,
     input_index: usize,
     decoded: Option<(&str, &str, usize)>,
-) -> Option<(String, Vec<Expr>)> {
+) -> Option<(String, Vec<Expr>, Option<AbiCall>)> {
     let memory = analyzer.trace_memory.as_ref()?;
     let offset = &instruction.input_operations[input_index];
     let size = &instruction.input_operations[input_index + 1];
@@ -91,7 +92,8 @@ fn symbolic_call_data(
                         || format!("Unresolved_{selector}"),
                         |(name, ..)| name.to_string(),
                     );
-                return Some((name, words));
+                let abi = AbiCall::recognize(instruction, &selector, &words);
+                return Some((name, words, abi));
             }
         }
     }
@@ -100,7 +102,7 @@ fn symbolic_call_data(
         let start = memory.expr(offset);
         Expr::slice("memory", start.clone(), Expr::binary(BinaryOp::Add, start, memory.expr(size)))
     });
-    Some((opcode_name(instruction.opcode).to_lowercase(), vec![data]))
+    Some((opcode_name(instruction.opcode).to_lowercase(), vec![data], None))
 }
 
 pub(crate) fn extcall_heuristic<'a>(
@@ -165,6 +167,7 @@ pub(crate) fn extcall_heuristic<'a>(
                         opcode_name(instruction.opcode)
                     );
                     function.push_statement(Statement::ExternalCall {
+                        abi: None,
                         address,
                         function: "transfer".to_string(),
                         args: vec![value],
@@ -199,7 +202,7 @@ pub(crate) fn extcall_heuristic<'a>(
                     return Ok(());
                 }
 
-                let (name, args) = if let Some(symbolic) = symbolic_call_data(
+                let (name, args, abi) = if let Some(symbolic) = symbolic_call_data(
                     analyzer_state,
                     instruction,
                     3,
@@ -228,6 +231,7 @@ pub(crate) fn extcall_heuristic<'a>(
                                 )
                             })
                             .collect(),
+                        None,
                     )
                 } else {
                     let start = analyzer_state.expr(&instruction.input_operations[3]);
@@ -242,10 +246,12 @@ pub(crate) fn extcall_heuristic<'a>(
                             start.clone(),
                             Expr::binary(BinaryOp::Add, start, size),
                         )],
+                        None,
                     )
                 };
 
                 function.push_statement(Statement::ExternalCall {
+                    abi,
                     address,
                     function: name,
                     args,
@@ -291,7 +297,7 @@ pub(crate) fn extcall_heuristic<'a>(
                     return Ok(());
                 }
 
-                let (name, args) = if let Some(symbolic) = symbolic_call_data(
+                let (name, args, abi) = if let Some(symbolic) = symbolic_call_data(
                     analyzer_state,
                     instruction,
                     2,
@@ -320,6 +326,7 @@ pub(crate) fn extcall_heuristic<'a>(
                                 )
                             })
                             .collect(),
+                        None,
                     )
                 } else {
                     let start = analyzer_state.expr(&instruction.input_operations[2]);
@@ -331,10 +338,12 @@ pub(crate) fn extcall_heuristic<'a>(
                             start.clone(),
                             Expr::binary(BinaryOp::Add, start, size),
                         )],
+                        None,
                     )
                 };
 
                 function.push_statement(Statement::ExternalCall {
+                    abi,
                     address,
                     function: name,
                     args,
