@@ -34,6 +34,7 @@ use heimdall_vm::{
     core::vm::VM,
     ext::selectors::{find_function_selectors, resolve_selectors},
 };
+use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -90,8 +91,11 @@ pub struct DecompileResult {
 ///
 /// A DecompileResult containing the decompiled source (if requested) and the ABI
 pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
-    // Keep the pipeline's nested async state out of the caller's future.
-    Box::pin(decompile_inner(args)).await
+    // Erase the pipeline's nested async state machine behind a boxed trait object
+    // so downstream crates never overflow rustc's layout query depth.
+    let fut: futures::future::BoxFuture<'static, Result<DecompileResult, Error>> =
+        Box::pin(decompile_inner(args));
+    fut.await
 }
 
 async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error> {
@@ -225,72 +229,19 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
 
     let entries = selectors.clone();
     let overall_sym_exec_time = Instant::now();
-    for (selector, entry_point) in selectors {
-        let start_sym_exec_time = Instant::now();
-        evm.reset();
-        let (map, jumpdest_count) = match evm.symbolic_exec_selector(
-            &selector,
-            entry_point,
-            Instant::now()
-                .checked_add(Duration::from_millis(args.timeout))
-                .expect("invalid timeout"),
-        ) {
-            Ok(map) => map,
-            Err(e) => {
-                warn!("failed to symbolically execute '{}': {}", selector, e);
-                continue;
-            }
-        };
-        symbolic_execution_maps.insert(selector.clone(), map);
-        debug!("symbolically executed '{}' in {:?}", selector, start_sym_exec_time.elapsed());
-        debug!("'{}' has {} unique branches", selector, jumpdest_count);
-    }
+    symbolic_execution_maps.extend(symbolic_exec_selectors(&evm, selectors, args.timeout));
     debug!("symbolic execution took {:?}", overall_sym_exec_time.elapsed());
     info!("symbolically executed {} selectors", symbolic_execution_maps.len());
 
     let start_analysis_time = Instant::now();
-    let handles = symbolic_execution_maps.into_iter().map(|(selector, trace_root)| {
-        let mut evm_clone = evm.clone();
-        async move {
-            let mut analyzer = Analyzer::new(
-                analyzer_type,
-                args.skip_resolving,
-                AnalyzedFunction::new(&selector, selector == "fallback"),
-            )
-            .with_solidity_allocator(solidity_allocator);
-
-            // analyze the symbolic execution trace
-            let mut analyzed_function = analyzer.analyze(trace_root).await?;
-
-            // if the function is constant, we can get the exact val
-            if analyzed_function.is_constant() && !analyzed_function.fallback {
-                evm_clone.reset();
-                let x = evm_clone.call(&decode_hex(&selector).expect("invalid selector"), 0)?;
-
-                let returns_param_type = analyzed_function
-                    .returns
-                    .as_ref()
-                    .map(|ret_type| to_type(&ret_type.without_location().to_string()))
-                    .unwrap_or(DynSolType::Bytes);
-
-                let decoded = returns_param_type
-                    .abi_decode(&x.returndata)
-                    .map(|decoded| match decoded {
-                        DynSolValue::String(s) => format!("\"{s}\""),
-                        DynSolValue::Uint(x, _) => x.to_string(),
-                        DynSolValue::Int(x, _) => x.to_string(),
-                        DynSolValue::Address(addr) => addr.to_checksum(None),
-                        token => format!("0x{token:?}"),
-                    })
-                    .unwrap_or_else(|_| encode_hex(&x.returndata));
-
-                analyzed_function.constant_value = Some(decoded);
-            }
-
-            Ok::<_, Error>(analyzed_function)
-        }
-    });
-    let mut analyzed_functions = futures::future::try_join_all(handles).await?;
+    let mut analyzed_functions = analyze_traces(
+        symbolic_execution_maps,
+        &evm,
+        analyzer_type,
+        args.skip_resolving,
+        solidity_allocator,
+    )
+    .await?;
     // Hash-map iteration order must not determine generated storage names or which type hint wins.
     analyzed_functions.sort_by(|a, b| a.selector.cmp(&b.selector));
 
@@ -448,16 +399,9 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
         ))
         .collect::<HashMap<_, _>>();
 
-    let canonical = canonical::CanonicalAnalysis::new(&contract_bytecode, hardfork);
-    for function in &mut analyzed_functions {
-        if let Some(pc) = entries
-            .get(&function.selector)
-            .and_then(|pc| usize::try_from(*pc).ok())
-            .or_else(|| function.fallback.then_some(0))
-        {
-            canonical.recover_function(function, pc);
-        }
-    }
+    let start_canonical_time = Instant::now();
+    canonical_recover_all(&contract_bytecode, hardfork, &entries, &mut analyzed_functions);
+    debug!("canonical recovery and verification took {:?}", start_canonical_time.elapsed());
     let verification = analyzed_functions
         .iter()
         .map(|function| (function.selector.clone(), function.verification.clone()))
@@ -500,6 +444,120 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
         proxy.as_ref(),
     )?;
     Ok(DecompileResult { source, abi, abi_with_details, verification, proxy, report })
+}
+
+fn canonical_recover_all(
+    bytecode: &[u8],
+    hardfork: heimdall_vm::core::HardFork,
+    entries: &HashMap<String, u128>,
+    analyzed_functions: &mut [AnalyzedFunction],
+) {
+    let canonical = canonical::CanonicalAnalysis::new(bytecode, hardfork);
+    analyzed_functions.par_iter_mut().for_each(|function| {
+        if let Some(pc) = entries
+            .get(&function.selector)
+            .and_then(|pc| usize::try_from(*pc).ok())
+            .or_else(|| function.fallback.then_some(0))
+        {
+            canonical.recover_function(function, pc);
+        }
+    });
+}
+
+fn symbolic_exec_selectors(
+    evm: &VM,
+    selectors: HashMap<String, u128>,
+    timeout_ms: u64,
+) -> Vec<(String, heimdall_vm::ext::exec::VMTrace)> {
+    selectors
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map_init(
+            || evm.clone(),
+            |local_evm, (selector, entry_point)| {
+                let start_sym_exec_time = Instant::now();
+                local_evm.reset();
+                match local_evm.symbolic_exec_selector(
+                    &selector,
+                    entry_point,
+                    Instant::now()
+                        .checked_add(Duration::from_millis(timeout_ms))
+                        .expect("invalid timeout"),
+                ) {
+                    Ok((map, jumpdest_count)) => {
+                        debug!(
+                            "symbolically executed '{}' in {:?}",
+                            selector,
+                            start_sym_exec_time.elapsed()
+                        );
+                        debug!("'{}' has {} unique branches", selector, jumpdest_count);
+                        Some((selector, map))
+                    }
+                    Err(e) => {
+                        warn!("failed to symbolically execute '{}': {}", selector, e);
+                        None
+                    }
+                }
+            },
+        )
+        .flatten()
+        .collect()
+}
+
+fn analyze_traces<'a>(
+    symbolic_execution_maps: HashMap<String, heimdall_vm::ext::exec::VMTrace>,
+    evm: &'a VM,
+    analyzer_type: AnalyzerType,
+    skip_resolving: bool,
+    solidity_allocator: bool,
+) -> futures::future::BoxFuture<'a, Result<Vec<AnalyzedFunction>, Error>> {
+    Box::pin(async move {
+        let handles = symbolic_execution_maps.into_iter().map(|(selector, trace_root)| {
+            let mut evm_clone = evm.clone();
+            tokio::spawn(async move {
+                let mut analyzer = Analyzer::new(
+                    analyzer_type,
+                    skip_resolving,
+                    AnalyzedFunction::new(&selector, selector == "fallback"),
+                )
+                .with_solidity_allocator(solidity_allocator);
+
+                let mut analyzed_function = analyzer.analyze(trace_root).await?;
+
+                if analyzed_function.is_constant() && !analyzed_function.fallback {
+                    evm_clone.reset();
+                    let x = evm_clone.call(&decode_hex(&selector).expect("invalid selector"), 0)?;
+
+                    let returns_param_type = analyzed_function
+                        .returns
+                        .as_ref()
+                        .map(|ret_type| to_type(&ret_type.without_location().to_string()))
+                        .unwrap_or(DynSolType::Bytes);
+
+                    let decoded = returns_param_type
+                        .abi_decode(&x.returndata)
+                        .map(|decoded| match decoded {
+                            DynSolValue::String(s) => format!("\"{s}\""),
+                            DynSolValue::Uint(x, _) => x.to_string(),
+                            DynSolValue::Int(x, _) => x.to_string(),
+                            DynSolValue::Address(addr) => addr.to_checksum(None),
+                            token => format!("0x{token:?}"),
+                        })
+                        .unwrap_or_else(|_| encode_hex(&x.returndata));
+
+                    analyzed_function.constant_value = Some(decoded);
+                }
+
+                Ok::<_, Error>(analyzed_function)
+            })
+        });
+        futures::future::try_join_all(handles)
+            .await
+            .map_err(|e| Error::Eyre(eyre!("analysis task panicked: {e}")))?
+            .into_iter()
+            .collect::<Result<Vec<_>, Error>>()
+    })
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use heimdall_common::{
     ether::signatures::{ResolveSelector, ResolvedFunction},
     utils::strings::{decode_hex, encode_hex_reduced},
 };
+use rayon::prelude::*;
 use tokio::task;
 use tracing::{debug, error, info, trace, warn};
 
@@ -154,64 +155,72 @@ pub async fn get_resolved_selectors(
 
 /// find all function selectors in the given EVM assembly.
 pub fn find_function_selectors(evm: &VM, assembly: &str) -> HashMap<String, u128> {
-    let mut function_selectors = HashMap::new();
     let mut handled_selectors = HashSet::new();
+    let mut candidates = Vec::new();
 
     // search through assembly for PUSHN (where 1 <= N <= 4) instructions, optimistically assuming
     // that they are function selectors
     for line in assembly.lines() {
-        let instruction_args: Vec<&str> = line.split_whitespace().collect();
+        let mut parts = line.split_whitespace();
+        let (Some(pc), Some(instruction), Some(arg)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
 
-        if instruction_args.len() >= 3 {
-            let instruction = instruction_args[1];
+        if matches!(instruction, "PUSH1" | "PUSH2" | "PUSH3" | "PUSH4") {
+            let raw_selector = arg
+                .strip_prefix("0x")
+                .or_else(|| arg.strip_prefix("0X"))
+                .unwrap_or(arg);
 
-            if matches!(instruction, "PUSH1" | "PUSH2" | "PUSH3" | "PUSH4") {
-                let raw_selector = instruction_args[2]
-                    .strip_prefix("0x")
-                    .or_else(|| instruction_args[2].strip_prefix("0X"))
-                    .unwrap_or(instruction_args[2]);
-
-                if raw_selector.is_empty() ||
-                    raw_selector.len() > 8 ||
-                    !raw_selector.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    continue;
-                }
-
-                let function_selector = format!("{:0>8}", raw_selector.to_ascii_lowercase());
-
-                // check if this function selector has already been handled
-                if handled_selectors.contains(&function_selector) {
-                    continue;
-                }
-
-                trace!(
-                    "optimistically assuming instruction {} {} {} is a function selector",
-                    instruction_args[0],
-                    instruction_args[1],
-                    instruction_args[2]
-                );
-
-                // add the function selector to the handled selectors
-                handled_selectors.insert(function_selector.clone());
-
-                // get the function's entry point
-                let function_entry_point =
-                    match resolve_entry_point(&mut evm.clone(), &function_selector) {
-                        0 => continue,
-                        x => x,
-                    };
-
-                trace!(
-                    "found function selector {} at entry point {}",
-                    function_selector,
-                    function_entry_point
-                );
-
-                function_selectors.insert(function_selector, function_entry_point);
+            if raw_selector.is_empty() ||
+                raw_selector.len() > 8 ||
+                !raw_selector.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                continue;
             }
+
+            let function_selector = format!("{:0>8}", raw_selector.to_ascii_lowercase());
+
+            // check if this function selector has already been handled
+            if !handled_selectors.insert(function_selector.clone()) {
+                continue;
+            }
+
+            trace!(
+                "optimistically assuming instruction {} {} {} is a function selector",
+                pc,
+                instruction,
+                arg
+            );
+            candidates.push(function_selector);
         }
     }
+
+    // Resolve candidate entry points in parallel, reusing one VM clone per worker thread.
+    let function_selectors: HashMap<String, u128> = candidates
+        .into_par_iter()
+        .map_init(
+            || evm.clone(),
+            |local_evm, function_selector| {
+                local_evm.reset();
+                let entry_point = resolve_entry_point(local_evm, &function_selector);
+                if entry_point == 0 {
+                    None
+                } else {
+                    trace!(
+                        "found function selector {} at entry point {}",
+                        function_selector,
+                        entry_point
+                    );
+                    Some((function_selector, entry_point))
+                }
+            },
+        )
+        .flatten()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect();
 
     info!("discovered {} function selectors in assembly", function_selectors.len());
     function_selectors

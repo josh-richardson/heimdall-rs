@@ -12,7 +12,6 @@ use heimdall_vm::core::{
     program::{BlockTerminator, Program},
     ssa::{ContextualSsa, SsaValue},
     vm::VM,
-    HardFork,
 };
 use serde::Serialize;
 
@@ -251,12 +250,12 @@ fn verify_single_run(bytecode: &[u8], expr: &Expr, env: &EvalEnv, run: usize) ->
     }
 }
 
-/// Check each contextual block with independently seeded stack and environment inputs.
-pub(crate) fn verify_block(
+/// Check each contextual block reusing an existing VM allocation across blocks and trials.
+pub(crate) fn verify_block_with_vm(
     program: &Program,
     point: &ContextualPoint,
     ssa: &ContextualSsa,
-    hardfork: HardFork,
+    vm: &mut VM,
 ) -> VerifyOutcome {
     let block = &program.blocks[point.block.index()];
     if block.terminator == BlockTerminator::Invalid {
@@ -270,16 +269,14 @@ pub(crate) fn verify_block(
 
     for trial in 0..4 {
         let env = generate_random_env(&mut rng);
-        let mut vm = VM::new(
-            &program.bytecode,
-            &env.calldata,
-            u256_to_address(env.address),
-            u256_to_address(env.origin),
-            u256_to_address(env.caller),
-            env.callvalue.to::<u128>(),
-            u128::MAX,
-        )
-        .with_hardfork(hardfork);
+        vm.gas_used = 0;
+        vm.reset();
+        vm.calldata = env.calldata;
+        vm.address = u256_to_address(env.address);
+        vm.origin = u256_to_address(env.origin);
+        vm.caller = u256_to_address(env.caller);
+        vm.value = env.callvalue.to::<u128>();
+        vm.gas_remaining = u128::MAX;
         vm.instruction = block.start_pc as u128 + 1;
         vm.storage.storage.extend(env.storage.iter().map(|(slot, value)| (*slot, *value)));
         for _ in &ssa.blocks[point].entry_stack {
@@ -291,7 +288,7 @@ pub(crate) fn verify_block(
             };
             vm.stack.push(input, WrappedOpcode::default());
         }
-        match verify_ssa_block(program, point, ssa, &mut vm) {
+        match verify_ssa_block(program, point, ssa, vm) {
             VerifyOutcome::Agree => result = VerifyOutcome::Agree,
             VerifyOutcome::Mismatch { pc, reason } => {
                 return VerifyOutcome::Mismatch { pc, reason: format!("trial {trial}: {reason}") };

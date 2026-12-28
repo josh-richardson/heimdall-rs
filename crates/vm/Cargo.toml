@@ -44,6 +44,7 @@ hashbrown.workspace = true
 once_cell.workspace = true
 paste = { workspace = true }
 petgraph = { workspace = true }
+rayon = { workspace = true }
 
 [features]
 step-tracing = []

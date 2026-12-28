@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use alloy::primitives::Address;
+use hashbrown::HashMap;
 use heimdall_vm::{
     core::{
         analysis::InstructionEffectKind,
@@ -13,15 +15,17 @@ use heimdall_vm::{
         opcodes::{self, OpCodeInfo},
         program::{BlockTerminator, Program},
         ssa::{build_contextual_ssa, ContextualSsa, SsaPredecessor, SsaValue, SsaValueId},
+        vm::VM,
         HardFork,
     },
     ext::exec::TraceTruncation,
 };
+use rayon::prelude::*;
 
 use super::{
     analyze::AnalyzerType,
     ir::{Expr, Statement},
-    verify::{verify_block, VerifyMismatch, VerifyOutcome},
+    verify::{verify_block_with_vm, VerifyMismatch, VerifyOutcome},
 };
 use crate::interfaces::AnalyzedFunction;
 
@@ -35,10 +39,12 @@ const MAX_RENDER_DEPTH: usize = 128;
 
 pub(crate) struct CanonicalAnalysis {
     program: Program,
-    hardfork: HardFork,
     cfg: ContextualCfg,
     flow: ContextualControlFlow,
     ssa: ContextualSsa,
+    /// Pre-verified block outcomes keyed by unique `ContextualPoint`, avoiding redundant
+    /// re-verification of shared helper blocks across functions.
+    block_verifications: HashMap<ContextualPoint, VerifyOutcome>,
 }
 
 impl CanonicalAnalysis {
@@ -53,7 +59,44 @@ impl CanonicalAnalysis {
         );
         let flow = analyze_contextual_control_flow(&cfg);
         let ssa = build_contextual_ssa(&program, &cfg);
-        Self { program, hardfork, cfg, flow, ssa }
+        let mut analysis = Self {
+            program,
+            cfg,
+            flow,
+            ssa,
+            block_verifications: HashMap::new(),
+        };
+        analysis.refresh_verifications(hardfork);
+        analysis
+    }
+
+    fn refresh_verifications(&mut self, hardfork: HardFork) {
+        let points: Vec<ContextualPoint> = self.cfg.exit_states.keys().cloned().collect();
+        let program = &self.program;
+        let ssa = &self.ssa;
+        self.block_verifications = points
+            .into_par_iter()
+            .map_init(
+                || {
+                    VM::new(
+                        &program.bytecode,
+                        &[],
+                        Address::ZERO,
+                        Address::ZERO,
+                        Address::ZERO,
+                        0,
+                        u128::MAX,
+                    )
+                    .with_hardfork(hardfork)
+                },
+                |vm, point| {
+                    let outcome = verify_block_with_vm(program, &point, ssa, vm);
+                    (point, outcome)
+                },
+            )
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect();
     }
 
     pub(crate) fn recover_function(&self, function: &mut AnalyzedFunction, entry_pc: usize) {
@@ -76,14 +119,17 @@ impl CanonicalAnalysis {
 
         let graph = FunctionGraph::new(self, root);
         for point in &graph.members {
-            if !self.cfg.exit_states.contains_key(*point) {
+            let Some(outcome) = self.block_verifications.get(*point) else {
                 function.verification.inconclusive += 1;
                 continue;
-            }
-            match verify_block(&self.program, point, &self.ssa, self.hardfork) {
+            };
+            match outcome {
                 VerifyOutcome::Agree => function.verification.verified_blocks += 1,
                 VerifyOutcome::Mismatch { pc, reason } => {
-                    function.verification.mismatches.push(VerifyMismatch { pc, reason });
+                    function
+                        .verification
+                        .mismatches
+                        .push(VerifyMismatch { pc: *pc, reason: reason.clone() });
                 }
                 VerifyOutcome::Inconclusive { .. } => function.verification.inconclusive += 1,
             }
@@ -268,6 +314,8 @@ impl<'a> FunctionGraph<'a> {
             .iter()
             .filter(|region| members.contains(&region.header))
             .map(|region| (&region.header, region))
+            .collect::<Vec<_>>()
+            .into_iter()
             .collect();
         Self { members, outgoing, incoming, loops }
     }
@@ -782,6 +830,7 @@ mod tests {
         let executed = [opcodes::PUSH1, 9, opcodes::STOP];
         let mut analysis = CanonicalAnalysis::new(&lifted, HardFork::Latest);
         analysis.program = Program::decode(&executed, HardFork::Latest);
+        analysis.refresh_verifications(HardFork::Latest);
         let mut function = AnalyzedFunction::new("fallback", true);
         function.analyzer_type = AnalyzerType::Solidity;
         function.logic.push("return 7;".to_owned());
