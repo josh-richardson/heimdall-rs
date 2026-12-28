@@ -392,9 +392,11 @@ impl VM {
                     return Ok(None);
                 }
 
-                // if any item on the stack has a depth > 16, it's probably a loop (because of stack
-                // too deep)
-                if stack_item_source_depth_too_deep(&vm.stack) {
+                // if we have already visited this jump frame and any item on the stack has a
+                // source AST depth > 64, it's probably a loop accumulating symbolic expressions
+                if handled_jumps.contains_key(&jump_frame) &&
+                    stack_item_source_depth_too_deep(&vm.stack)
+                {
                     parent_truncations.push(TraceTruncation::LoopCutoff {
                         pc: jump_frame.pc,
                         jumpdest: jump_frame.jumpdest,

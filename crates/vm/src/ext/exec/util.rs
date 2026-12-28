@@ -83,11 +83,10 @@ pub(super) fn stack_contains_too_many_of_the_same_item(stack: &Stack) -> bool {
     false
 }
 
-/// Check if the stack contains any item with a source operation depth > 16. If so, it is considered
-/// a loop. This check originates from the `stack too deep` error in Solidity due to the `DUP16` and
-/// `SWAP16` operation limitations.
+/// Check if the stack contains any item with a source operation depth > 64. If so, it is considered
+/// a loop accumulating deeply nested symbolic expressions.
 pub(super) fn stack_item_source_depth_too_deep(stack: &Stack) -> bool {
-    if stack.stack.iter().any(|frame| frame.operation.depth() > 16) {
+    if stack.stack.iter().any(|frame| frame.operation.depth() > 64) {
         trace!("jump matches loop-detection heuristic: 'stack_item_source_depth_too_deep'");
         return true;
     }
@@ -376,5 +375,25 @@ mod tests {
             Vec::new(),
         )]);
         assert!(jump_stack_depth_less_than_max_stack_depth(&current, &history));
+    }
+
+    #[test]
+    fn stack_item_source_depth_threshold_is_64() {
+        let mut op = WrappedOpcode::new(PUSH1, vec![U256::from(1).into()]);
+        // Build an AST of depth 64 (root + 63 nested levels = depth 64)
+        for _ in 0..63 {
+            op = WrappedOpcode::new(0x15, vec![op.into()]);
+        }
+        assert_eq!(op.depth(), 64);
+
+        let mut stack = Stack::new();
+        stack.push(U256::from(1), op.clone());
+        assert!(!stack_item_source_depth_too_deep(&stack));
+
+        // Depth 65 should trigger the heuristic
+        let deeper = WrappedOpcode::new(0x15, vec![op.into()]);
+        assert_eq!(deeper.depth(), 65);
+        stack.push(U256::from(1), deeper);
+        assert!(stack_item_source_depth_too_deep(&stack));
     }
 }

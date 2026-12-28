@@ -1,4 +1,5 @@
 use hashbrown::HashMap;
+use heimdall_vm::ext::exec::TraceTruncation;
 
 use crate::{
     core::{
@@ -84,7 +85,7 @@ fn has_side_effects(statement: &Statement) -> bool {
 /// `keccak256(slot)`. Requiring both forms avoids classifying arbitrary one-slot view functions as
 /// generated getters.
 pub(crate) fn detect_string_storage_getter(
-    function: &AnalyzedFunction,
+    function: &mut AnalyzedFunction,
     state: &mut PostprocessorState,
 ) -> Result<(), Error> {
     let string_like = function.returns.as_ref().is_some_and(|returns| {
@@ -92,9 +93,23 @@ pub(crate) fn detect_string_storage_getter(
     });
     if !string_like ||
         !function.arguments.is_empty() ||
-        !function.view ||
         function.statements.iter().any(has_side_effects)
     {
+        return Ok(())
+    }
+
+    let loop_cutoff_only = !function.truncations.is_empty() &&
+        function
+            .truncations
+            .iter()
+            .all(|truncation| matches!(truncation, TraceTruncation::LoopCutoff { .. }));
+
+    // Never collapse if there are non-LoopCutoff truncations (Timeout, StepError),
+    // or if the function is non-view without a LoopCutoff truncation.
+    if !function.truncations.is_empty() && !loop_cutoff_only {
+        return Ok(())
+    }
+    if !function.view && !loop_cutoff_only {
         return Ok(())
     }
 
@@ -117,7 +132,16 @@ pub(crate) fn detect_string_storage_getter(
 
     if roots.len() == 1 {
         let (root, evidence) = roots.into_iter().next().expect("checked one root");
-        if evidence.direct && evidence.marker && (evidence.dynamic || abi_encoded_return) {
+        if loop_cutoff_only {
+            if evidence.direct && (evidence.dynamic || evidence.marker) {
+                state.maybe_getter_for = Some(root);
+                function.view = true;
+                function.truncations.clear();
+                function
+                    .notices
+                    .retain(|notice| !notice.starts_with("Incomplete decompilation:"));
+            }
+        } else if evidence.direct && evidence.marker && (evidence.dynamic || abi_encoded_return) {
             state.maybe_getter_for = Some(root);
         }
     }
@@ -148,7 +172,7 @@ mod tests {
             }))),
         ];
         let mut state = PostprocessorState::default();
-        detect_string_storage_getter(&function, &mut state).unwrap();
+        detect_string_storage_getter(&mut function, &mut state).unwrap();
         assert_eq!(state.maybe_getter_for, Some(root));
     }
 
@@ -159,7 +183,97 @@ mod tests {
         function.returns = Some(SolidityType::String.in_memory());
         function.statements = vec![Statement::Return(Expr::StringLiteral("constant".to_string()))];
         let mut state = PostprocessorState::default();
-        detect_string_storage_getter(&function, &mut state).unwrap();
+        detect_string_storage_getter(&mut function, &mut state).unwrap();
         assert!(state.maybe_getter_for.is_none());
+    }
+
+    #[test]
+    fn collapses_loop_cutoff_string_storage_getter() {
+        let root = Expr::Literal(U256::from(3));
+        let mut function = AnalyzedFunction::new("06fdde03", false);
+        function.view = false;
+        function.returns = Some(SolidityType::String.in_memory());
+        function.truncations = vec![TraceTruncation::LoopCutoff {
+            pc: 0x42,
+            jumpdest: U256::from(0x30),
+            heuristic: "branch_count",
+        }];
+        function.notices = vec![
+            "Incomplete decompilation: loop cutoff at 0x42".to_string(),
+            "Retained notice".to_string(),
+        ];
+        function.statements = vec![
+            Statement::Expression(Expr::StorageAccess(Box::new(StoragePath::PackedField {
+                parent: Box::new(StoragePath::Slot { slot: Box::new(root.clone()) }),
+                bit_offset: 0,
+                bit_width: 8,
+            }))),
+            Statement::Return(Expr::StorageAccess(Box::new(StoragePath::DynamicArray {
+                parent: Box::new(StoragePath::Slot { slot: Box::new(root.clone()) }),
+                index: Box::new(Expr::identifier("index")),
+            }))),
+        ];
+
+        let mut state = PostprocessorState::default();
+        detect_string_storage_getter(&mut function, &mut state).unwrap();
+
+        assert_eq!(state.maybe_getter_for, Some(root));
+        assert!(function.view);
+        assert!(function.truncations.is_empty());
+        assert_eq!(function.notices, vec!["Retained notice".to_string()]);
+    }
+
+    #[test]
+    fn does_not_collapse_string_getter_with_timeout_or_side_effects() {
+        let root = Expr::Literal(U256::from(3));
+        let string_statements = vec![
+            Statement::Expression(Expr::StorageAccess(Box::new(StoragePath::PackedField {
+                parent: Box::new(StoragePath::Slot { slot: Box::new(root.clone()) }),
+                bit_offset: 0,
+                bit_width: 8,
+            }))),
+            Statement::Return(Expr::StorageAccess(Box::new(StoragePath::DynamicArray {
+                parent: Box::new(StoragePath::Slot { slot: Box::new(root.clone()) }),
+                index: Box::new(Expr::identifier("index")),
+            }))),
+        ];
+
+        // Timeout truncation must NOT collapse.
+        let mut timeout_fn = AnalyzedFunction::new("06fdde03", false);
+        timeout_fn.view = false;
+        timeout_fn.returns = Some(SolidityType::String.in_memory());
+        timeout_fn.truncations = vec![TraceTruncation::Timeout { pc: 0x42 }];
+        timeout_fn.notices = vec!["Incomplete decompilation: timeout at 0x42".to_string()];
+        timeout_fn.statements = string_statements.clone();
+        let mut state = PostprocessorState::default();
+        detect_string_storage_getter(&mut timeout_fn, &mut state).unwrap();
+        assert!(state.maybe_getter_for.is_none());
+        assert!(!timeout_fn.view);
+        assert_eq!(timeout_fn.truncations.len(), 1);
+        assert_eq!(timeout_fn.notices.len(), 1);
+
+        // Side effect with LoopCutoff must NOT collapse.
+        let mut stateful_fn = AnalyzedFunction::new("06fdde03", false);
+        stateful_fn.view = false;
+        stateful_fn.returns = Some(SolidityType::String.in_memory());
+        stateful_fn.truncations = vec![TraceTruncation::LoopCutoff {
+            pc: 0x42,
+            jumpdest: U256::from(0x30),
+            heuristic: "branch_count",
+        }];
+        stateful_fn.notices = vec!["Incomplete decompilation: loop cutoff at 0x42".to_string()];
+        stateful_fn.statements = string_statements;
+        stateful_fn.statements.push(Statement::Assign {
+            target: Expr::StorageAccess(Box::new(StoragePath::Slot {
+                slot: Box::new(root),
+            })),
+            value: Expr::Literal(U256::from(1)),
+        });
+        let mut state = PostprocessorState::default();
+        detect_string_storage_getter(&mut stateful_fn, &mut state).unwrap();
+        assert!(state.maybe_getter_for.is_none());
+        assert!(!stateful_fn.view);
+        assert_eq!(stateful_fn.truncations.len(), 1);
+        assert_eq!(stateful_fn.notices.len(), 1);
     }
 }

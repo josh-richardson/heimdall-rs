@@ -366,16 +366,37 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             (name.clone(), if rendered == "0" { "0x00".to_string() } else { rendered })
         })
         .collect::<HashMap<String, String>>();
+    let transient_slots = states
+        .iter()
+        .flat_map(|state| state.transient_root_slots.iter())
+        .map(|(name, slot)| {
+            let rendered = slot.render();
+            (name.clone(), if rendered == "0" { "0x00".to_string() } else { rendered })
+        })
+        .collect::<HashMap<String, String>>();
     let storage_variables = states
         .iter()
         .flat_map(|state| state.storage_type_map.iter())
-        .chain(states.iter().flat_map(|state| state.transient_type_map.iter()))
         .map(|(name, typ)| {
             (
                 name.clone(),
-                StorageVariable { typ: typ.clone(), slot: storage_slots.get(name).cloned() },
+                StorageVariable {
+                    typ: typ.clone(),
+                    slot: storage_slots.get(name).cloned(),
+                    is_transient: false,
+                },
             )
         })
+        .chain(states.iter().flat_map(|state| state.transient_type_map.iter()).map(|(name, typ)| {
+            (
+                name.clone(),
+                StorageVariable {
+                    typ: typ.clone(),
+                    slot: transient_slots.get(name).cloned(),
+                    is_transient: true,
+                },
+            )
+        }))
         .collect::<HashMap<_, _>>();
 
     // construct the abi for the given analyzed functions

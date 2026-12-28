@@ -17,6 +17,7 @@ use heimdall_common::{
         env::get_env,
         hex::ToLowerHex,
         io::{logging::TraceFactory, types::Parameterize},
+        strings::encode_hex,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -433,7 +434,7 @@ impl DecodedTransactionTrace {
                         .as_ref()
                         .unwrap_or(&vec![])
                         .iter()
-                        .map(|token| token.parameterize())
+                        .map(format_trace_value)
                         .collect(),
                     None => vec![],
                 },
@@ -442,7 +443,7 @@ impl DecodedTransactionTrace {
                         let outputs = call_result
                             .decoded_outputs
                             .iter()
-                            .map(|token| token.parameterize())
+                            .map(format_trace_value)
                             .collect::<Vec<String>>();
 
                         if outputs.is_empty() {
@@ -538,6 +539,38 @@ impl DecodedTransactionTrace {
     }
 }
 
+fn format_trace_value(token: &DynSolValue) -> String {
+    match token {
+        // Alloy stores ABI-decoded fixed bytes left-aligned (right-padded with zeroes).
+        DynSolValue::FixedBytes(val, size) => {
+            let len = (*size).min(val.len());
+            format!("bytes{}: 0x{}", size, encode_hex(&val[..len]))
+        }
+        DynSolValue::Array(vals) => {
+            let array_type = vals.first().map(|t| t.to_type()).unwrap_or_default();
+            let elements = vals
+                .iter()
+                .map(|t| format_trace_value(t).replace(&format!("{array_type}: "), ""))
+                .collect::<Vec<String>>()
+                .join(", ");
+            format!("{array_type}[]: [{elements}]")
+        }
+        DynSolValue::FixedArray(vals) => {
+            let array_type = vals.first().map(|t| t.to_type()).unwrap_or_default();
+            let elements = vals
+                .iter()
+                .map(|t| format_trace_value(t).replace(&format!("{array_type}: "), ""))
+                .collect::<Vec<String>>()
+                .join(", ");
+            format!("{}[{}]: [{}]", array_type, vals.len(), elements)
+        }
+        DynSolValue::Tuple(vals) => {
+            format!("({})", vals.iter().map(format_trace_value).collect::<Vec<String>>().join(", "))
+        }
+        _ => token.parameterize(),
+    }
+}
+
 fn wei_to_ether(wei: U256) -> f64 {
     // convert U256 to u64 safely
     let wei_u64: u64 = wei.min(U256::from(u64::MAX)).try_into().unwrap_or(0);
@@ -549,4 +582,30 @@ fn wei_to_ether(wei: U256) -> f64 {
     }
 
     wei_f64 / 10f64.powi(18)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heimdall_common::utils::strings::decode_hex;
+
+    #[tokio::test]
+    async fn callback_return_bytes4_displays_leading_selector_bytes() {
+        // Uniswap v4 beforeSwap return payload: (bytes4(0x575e24b4), int256(0), uint24(0x400000))
+        let raw = concat!(
+            "575e24b400000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000400000",
+        );
+        let call_output = CallOutput { gas_used: 21_000, output: Bytes::from(decode_hex(raw).unwrap()) };
+        let decoded = <DecodedCallResult as async_convert::TryFrom<CallOutput>>::try_from(call_output)
+            .await
+            .expect("failed to decode callback return");
+
+        let rendered: Vec<String> =
+            decoded.decoded_outputs.iter().map(format_trace_value).collect();
+        assert_eq!(rendered.len(), 3);
+        assert_eq!(rendered[0], "bytes4: 0x575e24b4");
+        assert_eq!(rendered[2], "uint: 4194304");
+    }
 }

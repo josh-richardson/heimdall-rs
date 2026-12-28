@@ -457,20 +457,115 @@ pub fn cache_signatures_from_abi(path: PathBuf) -> Result<()> {
 /// Heuristic to score a function signature based on its spamminess.
 pub fn score_signature(signature: &str, num_words: Option<usize>) -> u32 {
     // the score starts at 1000
-    let mut score = 1000;
+    let mut score: u32 = 1000;
+
+    let name = signature.split('(').next().unwrap_or("");
 
     // remove the length of the signature from the score
     // this will prioritize shorter signatures, which are typically less spammy
-    score -= signature.len() as u32;
+    score = score.saturating_sub(signature.len() as u32);
 
     // prioritize signatures with less numbers
-    score -= (signature.split('(').next().unwrap_or("").matches(|c: char| c.is_numeric()).count()
-        as u32) *
-        3;
+    score = score.saturating_sub((name.matches(|c: char| c.is_numeric()).count() as u32) * 3);
 
     // prioritize signatures with parameters
     let num_params = signature.matches(',').count() + 1;
     score += num_params as u32 * 10;
+
+    // reward standard UPPER_SNAKE_CASE names (e.g., DOMAIN_SEPARATOR, PERMIT_TYPEHASH)
+    if name.contains('_') &&
+        name.chars().any(|c| c.is_ascii_uppercase()) &&
+        name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+    {
+        score += 25;
+    }
+
+    // penalize 3+ consecutive identical letters (e.g., `KKK` in `fopwCDKKK`)
+    let has_triple_repeat = {
+        let mut prev: Option<char> = None;
+        let mut run = 0usize;
+        let mut found = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphabetic() {
+                let lower = ch.to_ascii_lowercase();
+                if prev == Some(lower) {
+                    run += 1;
+                    if run >= 3 {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    prev = Some(lower);
+                    run = 1;
+                }
+            } else {
+                prev = None;
+                run = 0;
+            }
+        }
+        found
+    };
+    if has_triple_repeat {
+        score = score.saturating_sub(40);
+    }
+
+    // penalize uppercase burst of 3+ chars immediately following lowercase letters (e.g., `fopwCDKKK`)
+    let has_upper_burst_after_lower = {
+        let mut seen_lower = false;
+        let mut upper_run = 0usize;
+        let mut found = false;
+        for ch in name.chars() {
+            if ch.is_ascii_lowercase() {
+                seen_lower = true;
+                upper_run = 0;
+            } else if ch.is_ascii_uppercase() {
+                if seen_lower {
+                    upper_run += 1;
+                    if upper_run >= 3 {
+                        found = true;
+                        break;
+                    }
+                }
+            } else {
+                seen_lower = false;
+                upper_run = 0;
+            }
+        }
+        found
+    };
+    if has_upper_burst_after_lower {
+        score = score.saturating_sub(35);
+    }
+
+    let is_vowel = |c: char| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+
+    // penalize long consonant runs (5+ consecutive non-vowel ASCII letters, ignoring `_`)
+    let has_long_consonant_run = {
+        let mut run = 0usize;
+        let mut found = false;
+        for ch in name.chars() {
+            if ch == '_' {
+                run = 0;
+            } else if ch.is_ascii_alphabetic() && !is_vowel(ch) {
+                run += 1;
+                if run >= 5 {
+                    found = true;
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        found
+    };
+    if has_long_consonant_run {
+        score = score.saturating_sub(25);
+    }
+
+    // penalize zero vowels in names of length >= 6
+    if name.len() >= 6 && !name.chars().any(is_vowel) {
+        score = score.saturating_sub(30);
+    }
 
     // count the number of parameters in the signature, if enabled
     if let Some(num_words) = num_words {
@@ -708,6 +803,14 @@ mod tests {
         let signature = String::from("test_signature");
         let score = score_signature(&signature, None);
         assert_eq!(score, 996);
+    }
+
+    #[test]
+    fn score_signature_prefers_domain_separator_over_collision_spam() {
+        assert!(
+            score_signature("DOMAIN_SEPARATOR()", None) > score_signature("fopwCDKKK()", None),
+            "DOMAIN_SEPARATOR() should outrank 4-byte collision spam fopwCDKKK()"
+        );
     }
 
     #[test]

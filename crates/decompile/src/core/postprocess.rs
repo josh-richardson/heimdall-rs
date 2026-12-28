@@ -215,6 +215,8 @@ pub(crate) struct PostprocessorState {
     pub storage_map: HashMap<Expr, Expr>,
     /// A mapping which holds inferred types for storage variables
     pub storage_type_map: HashMap<String, SolidityType>,
+    /// Generated transient variable names mapped back to their physical slots.
+    pub transient_root_slots: HashMap<String, Expr>,
     /// A mapping from transient storage locations to their corresponding variable names
     pub transient_map: HashMap<Expr, Expr>,
     /// A mapping which holds inferred types for transient storage variables
@@ -296,6 +298,7 @@ impl PostprocessOrchestrator {
             storage_type_hints: self.state.storage_type_hints.clone(),
             storage_root_slots: self.state.storage_root_slots.clone(),
             storage_map: self.state.storage_map.clone(),
+            transient_root_slots: self.state.transient_root_slots.clone(),
             transient_map: self.state.transient_map.clone(),
             storage_type_map: self.state.storage_type_map.clone(),
             transient_type_map: self.state.transient_type_map.clone(),

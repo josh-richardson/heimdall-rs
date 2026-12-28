@@ -44,6 +44,7 @@ async fn annotate_contract(source: &str, openrouter_api_key: &str, model: &str) 
 pub(crate) struct StorageVariable {
     pub typ: SolidityType,
     pub slot: Option<String>,
+    pub is_transient: bool,
 }
 
 pub(crate) async fn build_source(
@@ -461,6 +462,7 @@ fn get_storage_variables(
         .map(|(name, variable)| {
             let typ = &variable.typ;
             let slot = variable.slot.as_deref().unwrap_or("unknown");
+            let slot_kind = if variable.is_transient { "transient" } else { "storage" };
             if let Some(f) = unique_getter(functions, storage_variables, name) {
                 let name = f
                     .resolved_function
@@ -472,14 +474,14 @@ fn get_storage_variables(
                 return (
                     typ.is_mapping(),
                     U256::from_str(slot).ok(),
-                    format!("{typ} public {name}; // storage slot: {slot}"),
+                    format!("{typ} public {name}; // {slot_kind} slot: {slot}"),
                 );
             }
 
             (
                 typ.is_mapping(),
                 U256::from_str(slot).ok(),
-                format!("{typ} {name}; // storage slot: {slot}"),
+                format!("{typ} {name}; // {slot_kind} slot: {slot}"),
             )
         })
         .collect::<Vec<_>>();
@@ -992,7 +994,11 @@ mod tests {
         second.returns = Some(SolidityType::Uint(256));
         let variables = HashMap::from([(
             "store_a".to_string(),
-            StorageVariable { typ: SolidityType::Uint(256), slot: Some("0x00".to_string()) },
+            StorageVariable {
+                typ: SolidityType::Uint(256),
+                slot: Some("0x00".to_string()),
+                is_transient: false,
+            },
         )]);
         assert!(unique_getter(&[first, second], &variables, "store_a").is_none());
     }
@@ -1008,7 +1014,11 @@ mod tests {
         let functions = vec![canonical, alias];
         let variables = HashMap::from([(
             "store_a".to_string(),
-            StorageVariable { typ: SolidityType::Uint(256), slot: Some("0x00".to_string()) },
+            StorageVariable {
+                typ: SolidityType::Uint(256),
+                slot: Some("0x00".to_string()),
+                is_transient: false,
+            },
         )]);
         assert!(is_collapsible_getter(&functions[0], &functions, &variables));
         assert!(!is_collapsible_getter(&functions[1], &functions, &variables));
@@ -1025,11 +1035,24 @@ mod tests {
                         value: Box::new(SolidityType::Uint(256)),
                     },
                     slot: Some("0x03".to_string()),
+                    is_transient: false,
                 },
             ),
             (
                 "store_b".to_string(),
-                StorageVariable { typ: SolidityType::String, slot: Some("0x00".to_string()) },
+                StorageVariable {
+                    typ: SolidityType::String,
+                    slot: Some("0x00".to_string()),
+                    is_transient: false,
+                },
+            ),
+            (
+                "UNLOCKED".to_string(),
+                StorageVariable {
+                    typ: SolidityType::Bool,
+                    slot: Some("0x01".to_string()),
+                    is_transient: true,
+                },
             ),
         ]);
         let output = get_storage_variables(&variables, &[]);
@@ -1037,6 +1060,7 @@ mod tests {
             output,
             vec![
                 "string store_b; // storage slot: 0x00",
+                "bool UNLOCKED; // transient slot: 0x01",
                 "",
                 "mapping(address => uint256) storage_map_a; // storage slot: 0x03",
                 "",
@@ -1061,18 +1085,27 @@ mod tests {
         let variables = HashMap::from([
             (
                 "store_a".to_string(),
-                StorageVariable { typ: SolidityType::Address, slot: Some("0x00".to_string()) },
+                StorageVariable {
+                    typ: SolidityType::Address,
+                    slot: Some("0x00".to_string()),
+                    is_transient: false,
+                },
             ),
             (
                 "store_f".to_string(),
                 StorageVariable {
                     typ: SolidityType::FixedBytes(32),
                     slot: Some("0x00".to_string()),
+                    is_transient: false,
                 },
             ),
             (
                 "store_packed".to_string(),
-                StorageVariable { typ: SolidityType::Bool, slot: Some("0x00".to_string()) },
+                StorageVariable {
+                    typ: SolidityType::Bool,
+                    slot: Some("0x00".to_string()),
+                    is_transient: false,
+                },
             ),
         ]);
 
