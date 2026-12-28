@@ -36,6 +36,8 @@ const MAX_ANALYSIS_ITERATIONS: usize = 32_768;
 // Recursively expanded joins can duplicate code. Keep source lowering independently bounded.
 const MAX_EXPANDED_BLOCKS: usize = 512;
 const MAX_RENDER_DEPTH: usize = 128;
+const MAX_FALLBACK_INSTRUCTIONS: usize = 80;
+const MAX_INLINE_EXPR_DEPTH: usize = 5;
 
 pub(crate) struct CanonicalAnalysis {
     program: Program,
@@ -136,7 +138,7 @@ impl CanonicalAnalysis {
         }
 
         let diagnostics = graph.diagnostics(self);
-        let mut warnings = function
+        let mismatch_warnings = function
             .verification
             .mismatches
             .iter()
@@ -144,19 +146,57 @@ impl CanonicalAnalysis {
                 format!("verification mismatch at pc={:#x}: {}", mismatch.pc, mismatch.reason)
             })
             .collect::<BTreeSet<_>>();
-        warnings.extend(
-            graph
-                .members
-                .iter()
-                .filter(|point| self.cfg.unresolved_jumps.contains(**point))
-                .map(|point| format!("unresolved dynamic jump at pc={:#x}", self.last_pc(point))),
-        );
+        let unresolved_warnings = graph
+            .members
+            .iter()
+            .filter(|point| self.cfg.unresolved_jumps.contains(**point))
+            .map(|point| format!("unresolved dynamic jump at pc={:#x}", self.last_pc(point)))
+            .collect::<BTreeSet<_>>();
 
-        if !warnings.is_empty() {
+        if !mismatch_warnings.is_empty() ||
+            (!unresolved_warnings.is_empty() && function.logic.is_empty())
+        {
             if !diagnostics.is_empty() {
                 report(function, diagnostics);
             }
+            let mut warnings = mismatch_warnings;
+            warnings.extend(unresolved_warnings);
             self.render_fallback(function, &graph, warnings);
+            return;
+        }
+        if !unresolved_warnings.is_empty() {
+            if !diagnostics.is_empty() {
+                report(function, diagnostics);
+            } else {
+                function.pure = false;
+                function.view = false;
+                function.constant_value = None;
+                function.maybe_getter_for = None;
+            }
+            function
+                .notices
+                .extend(unresolved_warnings.iter().map(|message| format!("WARNING: {message}")));
+            let prefix = unresolved_warnings
+                .into_iter()
+                .map(|warning| {
+                    Statement::Expression(Expr::raw(format!(
+                        "// WARNING: {warning} (partial high-level recovery)"
+                    )))
+                })
+                .collect::<Vec<_>>();
+            if !function.statements.is_empty() {
+                let mut updated = prefix;
+                updated.append(&mut function.statements);
+                function.statements = updated;
+                function.render_statements();
+            } else {
+                let mut updated = prefix
+                    .into_iter()
+                    .flat_map(|stmt| stmt.render_lines(super::ir::RenderTarget::Solidity))
+                    .collect::<Vec<_>>();
+                updated.append(&mut function.logic);
+                function.logic = updated;
+            }
             return;
         }
         if !diagnostics.is_empty() {
@@ -229,17 +269,62 @@ impl CanonicalAnalysis {
         listing.push(Statement::Expression(Expr::raw(
             "// EVM instruction listing for known reachable blocks. Execution of this placeholder reverts.",
         )));
-        let blocks = graph.members.iter().map(|point| point.block).collect::<BTreeSet<_>>();
-        for block in blocks {
-            for instruction in self.program.block_instructions(block) {
+        let mismatch_pcs = function
+            .verification
+            .mismatches
+            .iter()
+            .map(|mismatch| mismatch.pc)
+            .collect::<BTreeSet<_>>();
+        let priority_blocks = graph
+            .members
+            .iter()
+            .filter(|point| {
+                self.cfg.unresolved_jumps.contains(**point) || {
+                    let block = &self.program.blocks[point.block.index()];
+                    mismatch_pcs
+                        .range(block.start_pc..=block.end_pc)
+                        .next()
+                        .is_some()
+                }
+            })
+            .map(|point| point.block)
+            .collect::<BTreeSet<_>>();
+        let other_blocks = graph
+            .members
+            .iter()
+            .map(|point| point.block)
+            .filter(|block| !priority_blocks.contains(block))
+            .collect::<BTreeSet<_>>();
+        let mut emitted_instructions = 0usize;
+        let mut omitted_instructions = 0usize;
+        let mut omitted_blocks = 0usize;
+        for block in priority_blocks.into_iter().chain(other_blocks) {
+            let instructions = self.program.block_instructions(block);
+            if emitted_instructions >= MAX_FALLBACK_INSTRUCTIONS {
+                omitted_instructions += instructions.len();
+                omitted_blocks += 1;
+                continue;
+            }
+            for instruction in instructions {
+                if emitted_instructions >= MAX_FALLBACK_INSTRUCTIONS {
+                    omitted_instructions += 1;
+                    continue;
+                }
                 let name = OpCodeInfo::from(instruction.opcode).name();
                 let bytes = heimdall_common::utils::strings::encode_hex(&instruction.immediate);
-                let operand = if bytes.is_empty() { String::new() } else { format!(" 0x{bytes}") };
+                let operand =
+                    if bytes.is_empty() { String::new() } else { format!(" 0x{bytes}") };
                 listing.push(Statement::Expression(Expr::raw(format!(
                     "// pc={:#06x} [{:#04x}] {name}{operand}",
                     instruction.pc, instruction.opcode,
                 ))));
+                emitted_instructions += 1;
             }
+        }
+        if omitted_instructions > 0 {
+            listing.push(Statement::Expression(Expr::raw(format!(
+                "// ... omitted {omitted_instructions} additional instructions across {omitted_blocks} reachable blocks",
+            ))));
         }
         if function.verification.mismatches.is_empty() && !function.logic.is_empty() {
             listing.push(Statement::Expression(Expr::raw(
@@ -368,6 +453,8 @@ struct Lowerer<'a> {
     live_phis: BTreeSet<SsaValueId>,
     live_values: BTreeSet<SsaValueId>,
     aliases: BTreeMap<SsaValueId, SsaValueId>,
+    use_counts: HashMap<SsaValueId, usize>,
+    cross_block_uses: BTreeSet<SsaValueId>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -389,6 +476,8 @@ impl<'a> Lowerer<'a> {
             live_values: BTreeSet::new(),
             live_phis: BTreeSet::new(),
             aliases,
+            use_counts: HashMap::new(),
+            cross_block_uses: BTreeSet::new(),
         }
     }
 
@@ -403,7 +492,8 @@ impl<'a> Lowerer<'a> {
 
         let mut output = Vec::new();
         for edge in prelude {
-            output.extend(self.operations(&edge.source)?);
+            let (ops, _) = self.operations(&edge.source)?;
+            output.extend(ops);
             output.extend(self.transfer(edge)?);
         }
         output.extend(self.region(entry, None, &mut BTreeSet::new(), 0)?);
@@ -455,13 +545,50 @@ impl<'a> Lowerer<'a> {
 
     fn mark_live<'p>(&mut self, points: impl Iterator<Item = &'p ContextualPoint>) {
         let ssa = &self.analysis.ssa;
-        let mut pending = Vec::new();
-        for point in points {
+        let all_points: Vec<&'p ContextualPoint> = points.collect();
+        let mut def_block = HashMap::<SsaValueId, &ContextualPoint>::new();
+        for &point in &all_points {
             let block = &ssa.blocks[point];
-            pending.extend(block.condition);
-            pending.extend(block.jump_target);
+            for &id in &block.definitions {
+                def_block.insert(id, point);
+            }
+        }
+
+        let aliases = &self.aliases;
+        let resolve_id = |mut id: SsaValueId| {
+            for _ in 0..=aliases.len() {
+                let Some(&next) = aliases.get(&id) else { return id };
+                id = next;
+            }
+            id
+        };
+        let record_use = |raw_id: SsaValueId,
+                          use_point: Option<&ContextualPoint>,
+                          use_counts: &mut HashMap<SsaValueId, usize>,
+                          cross_block: &mut BTreeSet<SsaValueId>| {
+            let id = resolve_id(raw_id);
+            *use_counts.entry(id).or_insert(0) += 1;
+            if use_point.is_none() || def_block.get(&id).copied() != use_point {
+                cross_block.insert(id);
+            }
+        };
+
+        let mut pending = Vec::new();
+        for &point in &all_points {
+            let block = &ssa.blocks[point];
+            if let Some(cond) = block.condition {
+                record_use(cond, Some(point), &mut self.use_counts, &mut self.cross_block_uses);
+                pending.push(cond);
+            }
+            if let Some(target) = block.jump_target {
+                record_use(target, Some(point), &mut self.use_counts, &mut self.cross_block_uses);
+                pending.push(target);
+            }
             for effect in &block.effects {
-                pending.extend(&effect.inputs);
+                for &input in &effect.inputs {
+                    record_use(input, Some(point), &mut self.use_counts, &mut self.cross_block_uses);
+                    pending.push(input);
+                }
             }
             // Reads can observe state and memory expansion even when their stack result is dead.
             pending.extend(block.definitions.iter().copied().filter(|id| {
@@ -480,12 +607,24 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             match ssa.value(id) {
-                Some(SsaValue::Operation { inputs, .. }) => pending.extend(inputs),
+                Some(SsaValue::Operation { inputs, .. }) => {
+                    let owner = def_block.get(&id).copied();
+                    for &input in inputs {
+                        record_use(input, owner, &mut self.use_counts, &mut self.cross_block_uses);
+                        pending.push(input);
+                    }
+                }
                 Some(SsaValue::Phi { point, slot }) => {
                     self.live_phis.insert(id);
-                    pending.extend(
-                        ssa.blocks[point].phis[*slot].inputs.iter().map(|input| input.value),
-                    );
+                    for input in &ssa.blocks[point].phis[*slot].inputs {
+                        record_use(
+                            input.value,
+                            None,
+                            &mut self.use_counts,
+                            &mut self.cross_block_uses,
+                        );
+                        pending.push(input.value);
+                    }
                 }
                 _ => {}
             }
@@ -503,13 +642,40 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn values(&self, ids: &[SsaValueId]) -> Result<Vec<Expr>, String> {
-        ids.iter().map(|&id| self.value(id)).collect()
+    fn value_with_inlined(
+        &self,
+        id: SsaValueId,
+        inlined: &HashMap<SsaValueId, (Expr, usize)>,
+    ) -> Result<(Expr, usize), String> {
+        let id = self.resolve(id);
+        if let Some((expr, depth)) = inlined.get(&id) {
+            return Ok((expr.clone(), *depth));
+        }
+        Ok((self.value(id)?, 1))
     }
 
-    fn operations(&mut self, point: &ContextualPoint) -> Result<Vec<Statement>, String> {
+    fn values_with_inlined(
+        &self,
+        ids: &[SsaValueId],
+        inlined: &HashMap<SsaValueId, (Expr, usize)>,
+    ) -> Result<(Vec<Expr>, usize), String> {
+        let mut out = Vec::with_capacity(ids.len());
+        let mut max_depth = 0usize;
+        for &id in ids {
+            let (expr, depth) = self.value_with_inlined(id, inlined)?;
+            max_depth = max_depth.max(depth);
+            out.push(expr);
+        }
+        Ok((out, max_depth))
+    }
+
+    fn operations(
+        &mut self,
+        point: &ContextualPoint,
+    ) -> Result<(Vec<Statement>, HashMap<SsaValueId, (Expr, usize)>), String> {
         let block = &self.analysis.ssa.blocks[point];
         let mut statements = Vec::new();
+        let mut inlined = HashMap::<SsaValueId, (Expr, usize)>::new();
         let mut effects = block.effects.iter().peekable();
         for &id in &block.definitions {
             let Some(SsaValue::Operation { pc, opcode, inputs, .. }) = self.analysis.ssa.value(id)
@@ -517,15 +683,22 @@ impl<'a> Lowerer<'a> {
                 continue;
             };
             while let Some(effect) = effects.next_if(|effect| effect.pc < *pc) {
-                statements.push(Statement::Expression(evm_call(
-                    effect.opcode,
-                    self.values(&effect.inputs)?,
-                )));
+                let (args, _) = self.values_with_inlined(&effect.inputs, &inlined)?;
+                statements.push(Statement::Expression(evm_call(effect.opcode, args)));
             }
             let effect = effects.next_if(|effect| effect.pc == *pc);
             if effect.is_some() || self.live_values.contains(&id) {
-                let value = evm_call(*opcode, self.values(inputs)?);
-                if self.live_values.contains(&id) {
+                let (args, max_depth) = self.values_with_inlined(inputs, &inlined)?;
+                let value = evm_call(*opcode, args);
+                let depth = max_depth + 1;
+                let can_inline = effect.is_none() &&
+                    is_pure_inlineable_opcode(*opcode) &&
+                    depth <= MAX_INLINE_EXPR_DEPTH &&
+                    self.use_counts.get(&id).copied().unwrap_or(0) == 1 &&
+                    !self.cross_block_uses.contains(&id);
+                if can_inline {
+                    inlined.insert(id, (value, depth));
+                } else if self.live_values.contains(&id) {
                     self.bindings.insert(name(id));
                     statements.push(binding(name(id), Some(value), false));
                 } else {
@@ -534,10 +707,10 @@ impl<'a> Lowerer<'a> {
             }
         }
         for effect in effects {
-            statements
-                .push(Statement::Expression(evm_call(effect.opcode, self.values(&effect.inputs)?)));
+            let (args, _) = self.values_with_inlined(&effect.inputs, &inlined)?;
+            statements.push(Statement::Expression(evm_call(effect.opcode, args)));
         }
-        Ok(statements)
+        Ok((statements, inlined))
     }
 
     fn transfer(&mut self, edge: &ContextualEdge) -> Result<Vec<Statement>, String> {
@@ -697,7 +870,7 @@ impl<'a> Lowerer<'a> {
         path: &mut BTreeSet<&'a ContextualPoint>,
         depth: usize,
     ) -> Result<Vec<Statement>, String> {
-        let mut statements = self
+        let (mut statements, inlined) = self
             .operations(point)
             .map_err(|error| format!("{error} at pc={:#x}", self.analysis.pc(point)))?;
         let edges = self.graph.outgoing.get(point).map(Vec::as_slice).unwrap_or_default();
@@ -761,7 +934,7 @@ impl<'a> Lowerer<'a> {
                         condition: evm_call(
                             opcodes::EQ,
                             vec![
-                                self.value(destination)?,
+                                self.value_with_inlined(destination, &inlined)?.0,
                                 Expr::Literal(alloy::primitives::U256::from(
                                     self.analysis.pc(&edge.target),
                                 )),
@@ -787,9 +960,14 @@ impl<'a> Lowerer<'a> {
         if !taken.is_empty() && !fallthrough.is_empty() {
             let then_body = branch(taken)?;
             let else_body = branch(fallthrough)?;
-            let condition = self.value(block.condition.ok_or_else(|| {
-                format!("missing condition at pc={:#x}", self.analysis.last_pc(point))
-            })?)?;
+            let condition = self
+                .value_with_inlined(
+                    block.condition.ok_or_else(|| {
+                        format!("missing condition at pc={:#x}", self.analysis.last_pc(point))
+                    })?,
+                    &inlined,
+                )?
+                .0;
             statements.push(Statement::IfElse { condition, then_body, else_body });
         } else {
             statements.extend(branch(if taken.is_empty() { fallthrough } else { taken })?);
@@ -808,6 +986,51 @@ fn binding(name: String, value: Option<Expr>, declare: bool) -> Statement {
 
 fn raw(text: impl Into<String>) -> Statement {
     Statement::Expression(Expr::raw(text))
+}
+
+fn is_pure_inlineable_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        opcodes::ADD |
+            opcodes::MUL |
+            opcodes::SUB |
+            opcodes::DIV |
+            opcodes::SDIV |
+            opcodes::MOD |
+            opcodes::SMOD |
+            opcodes::ADDMOD |
+            opcodes::MULMOD |
+            opcodes::EXP |
+            opcodes::SIGNEXTEND |
+            opcodes::LT |
+            opcodes::GT |
+            opcodes::SLT |
+            opcodes::SGT |
+            opcodes::EQ |
+            opcodes::ISZERO |
+            opcodes::AND |
+            opcodes::OR |
+            opcodes::XOR |
+            opcodes::NOT |
+            opcodes::BYTE |
+            opcodes::SHL |
+            opcodes::SHR |
+            opcodes::SAR |
+            opcodes::CALLDATALOAD |
+            opcodes::CALLDATASIZE |
+            opcodes::CALLVALUE |
+            opcodes::ADDRESS |
+            opcodes::CALLER |
+            opcodes::ORIGIN |
+            opcodes::GASPRICE |
+            opcodes::COINBASE |
+            opcodes::TIMESTAMP |
+            opcodes::NUMBER |
+            opcodes::PREVRANDAO |
+            opcodes::GASLIMIT |
+            opcodes::CHAINID |
+            opcodes::BASEFEE
+    )
 }
 
 fn evm_call(opcode: u8, args: Vec<Expr>) -> Expr {
@@ -857,11 +1080,10 @@ mod tests {
         function.logic.push("store_a = msg.value;\nreturn store_a;".to_owned());
         analysis.recover_function(&mut function, 0);
 
-        assert!(function.logic.iter().any(|line| line.contains("Partial high-level findings")));
-        assert!(function.logic.iter().any(|line| line == "// store_a = msg.value;"));
-        assert!(function.logic.iter().any(|line| line == "// return store_a;"));
+        assert!(function.logic.iter().any(|line| line.contains("store_a = msg.value;")));
+        assert!(function.logic.iter().any(|line| line.contains("return store_a;")));
         assert!(!function.pure && !function.view);
-        assert!(function.assembly_fallback);
+        assert!(!function.assembly_fallback);
         assert!(function
             .logic
             .iter()

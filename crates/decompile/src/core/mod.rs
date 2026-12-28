@@ -408,7 +408,7 @@ async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error>
         .collect();
 
     semantic::recover_roles(&mut analyzed_functions, &mut storage_variables);
-    typed_calls::recover_calls(&mut analyzed_functions);
+    typed_calls::recover_calls(&mut analyzed_functions, &storage_variables);
 
     // construct the abi for the given analyzed functions
     let mut abi = build_abi(&analyzed_functions, &all_resolved_errors, &all_resolved_events)?;

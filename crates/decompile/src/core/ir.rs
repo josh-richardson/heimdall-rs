@@ -1090,6 +1090,7 @@ impl Statement {
                     args.iter().map(Expr::render).collect::<Vec<_>>().join(", ")
                 )
             }
+            Self::Expression(Expr::Raw(raw)) if raw.trim_start().starts_with("//") => raw.clone(),
             Self::Expression(expr) => format!("{};", expr.render()),
             Self::AssemblyAssign { target, function, args } => format!(
                 "assembly {{ {target} := {function}({}) }}",
