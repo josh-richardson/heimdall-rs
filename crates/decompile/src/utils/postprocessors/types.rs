@@ -136,16 +136,17 @@ fn unwrap_packed_address_write(target: &Expr, value: Expr, state: &Postprocessor
     while let Expr::Index { base, .. } | Expr::Member { base, .. } = root {
         root = base;
     }
-    if matches!(root, Expr::Identifier(name) if state.storage_root_slots.contains_key(name)) ||
-        infer_type(target, state).without_location() != SolidityType::Address
-    {
+    if matches!(root, Expr::Identifier(name) if state.storage_root_slots.contains_key(name)) {
         return value;
     }
+    let is_address = |expr| infer_type(expr, state).without_location() == SolidityType::Address;
+    let target_is_address = is_address(target);
     match value {
         Expr::Binary { op: BinaryOp::BitOr, lhs, rhs } => {
-            if is_upper_96_bit_mask(&lhs, target) {
+            if is_upper_96_bit_mask(&lhs, target) && (target_is_address || is_address(&rhs)) {
                 *rhs
-            } else if is_upper_96_bit_mask(&rhs, target) {
+            } else if is_upper_96_bit_mask(&rhs, target) && (target_is_address || is_address(&lhs))
+            {
                 *lhs
             } else {
                 Expr::Binary { op: BinaryOp::BitOr, lhs, rhs }
@@ -473,6 +474,15 @@ mod tests {
         ];
         let mut state = PostprocessorState::default();
         state.storage_type_map.insert("token0".to_string(), SolidityType::Address);
+
+        let mut rhs_typed = function.clone();
+        let mut rhs_state = PostprocessorState::default();
+        for arg in ["arg0", "arg1"] {
+            rhs_state.memory_type_map.insert(arg.to_string(), SolidityType::Address);
+        }
+        finalize_function(&mut rhs_typed, &mut rhs_state).unwrap();
+        assert_eq!(rhs_typed.statements[0].render(RenderTarget::Solidity), "token0 = arg0;");
+        assert_eq!(rhs_typed.statements[1].render(RenderTarget::Solidity), "token0 = arg1;");
 
         let mut raw = function.clone();
         let mut raw_state = state.clone();

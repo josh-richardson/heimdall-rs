@@ -13,7 +13,106 @@ use heimdall_common::{
 use tokio::task;
 use tracing::{debug, error, info, trace, warn};
 
-use crate::core::vm::VM;
+use crate::core::{
+    opcodes::{self, WrappedInput, WrappedOpcode},
+    vm::{Instruction, VM},
+};
+
+fn pushed_literal(op: &WrappedOpcode) -> Option<U256> {
+    match (op.opcode, op.inputs.as_slice()) {
+        (opcodes::PUSH0, []) => Some(U256::ZERO),
+        (opcodes::PUSH1..=opcodes::PUSH32, [WrappedInput::Raw(value)]) => Some(*value),
+        _ => None,
+    }
+}
+
+fn literal_input(input: &WrappedInput) -> Option<U256> {
+    match input {
+        WrappedInput::Opcode(op) => pushed_literal(op),
+        WrappedInput::Raw(value) => Some(*value),
+    }
+}
+
+fn reads_calldata_head(op: &WrappedOpcode) -> bool {
+    op.opcode == opcodes::CALLDATALOAD &&
+        op.inputs.first().and_then(literal_input) == Some(U256::ZERO)
+}
+
+#[derive(Default)]
+struct SelectorMemory {
+    start: Option<U256>,
+    // Each executed MLOAD wraps its offset in a fresh Arc. Stack copies keep that identity.
+    reads: Vec<Arc<WrappedOpcode>>,
+}
+
+impl SelectorMemory {
+    fn observe(&mut self, step: &Instruction) {
+        use opcodes::*;
+        let input = |index: usize| step.input_operations.get(index).and_then(pushed_literal);
+        let write = match step.opcode {
+            MSTORE => Some((input(0), Some(U256::from(32)))),
+            MSTORE8 => Some((input(0), Some(U256::from(1)))),
+            CALLDATACOPY | CODECOPY | RETURNDATACOPY | MCOPY => Some((input(0), input(2))),
+            EXTCODECOPY => Some((input(1), input(3))),
+            CALL | CALLCODE => Some((input(5), input(6))),
+            DELEGATECALL | STATICCALL => Some((input(4), input(5))),
+            _ => None,
+        };
+        if let Some((offset, size)) = write {
+            if let Some(start) = self.start {
+                if size != Some(U256::ZERO) &&
+                    offset.is_none_or(|offset| {
+                        offset < start + U256::from(4) &&
+                            size.and_then(|size| offset.checked_add(size))
+                                .is_none_or(|end| end > start)
+                    })
+                {
+                    self.start = None;
+                }
+            }
+        }
+
+        match step.opcode {
+            CALLDATACOPY
+                if input(1) == Some(U256::ZERO) &&
+                    input(2).is_some_and(|size| size >= U256::from(4)) =>
+            {
+                if let Some(offset) = input(0).filter(|offset| *offset <= U256::from(28)) {
+                    self.start = Some(offset);
+                }
+            }
+            MSTORE => {
+                let Some(offset) = input(0) else { return };
+                let Some(value) = step.input_operations.get(1) else { return };
+                if offset <= U256::from(28) && reads_calldata_head(value) {
+                    self.start = Some(offset);
+                } else if offset.is_zero() &&
+                    value.opcode == SHR &&
+                    matches!(value.inputs.as_slice(), [shift, WrappedInput::Opcode(head)]
+                        if literal_input(shift) == Some(U256::from(224)) && reads_calldata_head(head))
+                {
+                    self.start = Some(U256::from(28));
+                }
+            }
+            MLOAD if self.start.is_some() && input(0) == Some(U256::ZERO) => {
+                if let Some(WrappedInput::Opcode(offset)) =
+                    step.output_operations.first().and_then(|op| op.inputs.first())
+                {
+                    self.reads.push(Arc::clone(offset));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn supplies(&self, op: &WrappedOpcode) -> bool {
+        if let (opcodes::MLOAD, [WrappedInput::Opcode(offset)]) = (op.opcode, op.inputs.as_slice())
+        {
+            return self.reads.iter().any(|read| Arc::ptr_eq(read, offset));
+        }
+        op.inputs.iter().any(|input| matches!(input, WrappedInput::Opcode(op) if self.supplies(op)))
+    }
+}
 
 /// Finds and resolves function selectors from disassembled bytecode
 ///
@@ -146,7 +245,7 @@ fn matches_selector_op(condition: &str, reduced_selector: &str, op: &str) -> boo
 /// resolve a selector's function entry point from the EVM bytecode
 pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
     let mut handled_jumps = HashSet::new();
-    let mut copied_selector_to_mem0 = false;
+    let mut selector_memory = SelectorMemory::default();
 
     // execute the EVM call to find the entry point for the given selector
     let selector_bytes = decode_hex(selector).expect("Failed to decode selector.");
@@ -163,27 +262,16 @@ pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
             Err(_) => break, // the call failed, so we can't resolve the selector
         };
 
-        // Vyper 0.2.x copies the 4-byte selector into memory[0..32] via
-        // CALLDATACOPY(destOffset <= 28, offset = 0, size >= 4) and then reads it with MLOAD(0).
-        if call.last_instruction.opcode == 0x37 {
-            let inputs = &call.last_instruction.inputs;
-            if inputs.get(1) == Some(&U256::ZERO) &&
-                inputs.first().is_some_and(|dest| *dest <= U256::from(28)) &&
-                inputs.get(2).is_some_and(|sz| *sz >= U256::from(4))
-            {
-                copied_selector_to_mem0 = true;
-            }
-        }
+        selector_memory.observe(&call.last_instruction);
 
         // if the opcode is a JUMPI and it matched the selector, return the function's entry point
         if call.last_instruction.opcode == 0x57 {
-            let jump_condition = call.last_instruction.input_operations[1].solidify();
+            let condition = &call.last_instruction.input_operations[1];
+            let jump_condition = condition.solidify();
             let jump_taken = !call.last_instruction.inputs[1].is_zero();
 
-            let has_selector_source = jump_condition.contains("msg.data[0]") ||
-                (copied_selector_to_mem0 &&
-                    (jump_condition.contains("memory[0]") ||
-                        jump_condition.contains("memory[0x00]")));
+            let has_selector_source =
+                jump_condition.contains("msg.data[0]") || selector_memory.supplies(condition);
 
             if has_selector_source {
                 // Solidity `EQ` dispatch: jump is taken to the function body
@@ -344,9 +432,8 @@ mod tests {
     fn test_vyper_xor_and_sub_fallthrough_dispatch() {
         // Branch 1 (XOR 0x11223344): JUMPI at 0x0f -> fallthrough at 0x10, mismatch jumps to 0x11
         // Branch 2 (SUB 0x55667788): JUMPI at 0x1b -> fallthrough at 0x1c, mismatch jumps to 0x1d
-        let vm = new_selector_vm(
-            "0x60003560e01c80631122334418601157005b80635566778803601d57005b00",
-        );
+        let vm =
+            new_selector_vm("0x60003560e01c80631122334418601157005b80635566778803601d57005b00");
         let asm = "\
             000000 PUSH1 00\n\
             000002 CALLDATALOAD\n\
@@ -378,9 +465,8 @@ mod tests {
     fn test_vyper_iszero_eq_fallthrough_dispatch() {
         // Branch 1 (ISZERO(EQ(0xdeadbeef))): JUMPI at 0x10 -> fallthrough at 0x11
         // Branch 2 (ISZERO(EQ(0x0000cafe))): JUMPI at 0x1b -> fallthrough at 0x1c
-        let vm = new_selector_vm(
-            "0x60003560e01c8063deadbeef1415601257005b8061cafe1415601d57005b00",
-        );
+        let vm =
+            new_selector_vm("0x60003560e01c8063deadbeef1415601257005b8061cafe1415601d57005b00");
         let asm = "\
             000000 PUSH1 00\n\
             000002 CALLDATALOAD\n\
@@ -408,6 +494,12 @@ mod tests {
         assert_eq!(selectors.len(), 2);
         assert_eq!(selectors.get("deadbeef"), Some(&0x11));
         assert_eq!(selectors.get("0000cafe"), Some(&0x1c));
+    }
+
+    #[test]
+    fn resolves_selector_stored_after_shifting_the_calldata_word() {
+        let mut vm = new_selector_vm("0x60003560e01c60005263aabbccdd60005114601657005b00");
+        assert_eq!(resolve_entry_point(&mut vm, "aabbccdd"), 0x16);
     }
 
     #[test]

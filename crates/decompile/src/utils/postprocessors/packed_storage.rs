@@ -478,13 +478,30 @@ fn visit_statements(statements: &[Statement], visitor: &mut impl FnMut(&Statemen
     }
 }
 
+fn address_input(expr: &Expr, function: &AnalyzedFunction) -> bool {
+    let Expr::Identifier(name) = expr else {
+        return matches!(expr, Expr::Cast { ty: SolidityType::Address, .. });
+    };
+    if matches!(name.as_str(), "msg.sender" | "tx.origin" | "address(this)") {
+        return true;
+    }
+    name.strip_prefix("arg")
+        .and_then(|index| index.parse::<usize>().ok())
+        .and_then(|index| function.arguments.get(&index))
+        .is_some_and(|argument| argument.potential_types().first() == Some(&SolidityType::Address))
+}
+
 pub(crate) fn recover_layouts(functions: &mut [AnalyzedFunction]) -> HashMap<Expr, PackedLayout> {
     let mut evidence = EvidenceMap::new();
     for function in functions.iter() {
         visit_statements(&function.statements, &mut |statement| {
             if let Some(write) = Write::parse(statement) {
                 if let Some(field) = Field::from_mask(write.changed) {
-                    observe(&mut evidence, write.target, Some(field), false);
+                    let address = field.width == 160 &&
+                        write.parts.as_slice().first().is_some_and(|part| {
+                            write.parts.len() == 1 && address_input(part.value, function)
+                        });
+                    observe(&mut evidence, write.target, Some(field), address);
                 }
                 // Preservation reads describe the destination word. Only the retained inputs
                 // can be evidence for fields that feed this write.

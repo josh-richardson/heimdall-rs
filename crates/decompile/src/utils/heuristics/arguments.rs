@@ -183,6 +183,20 @@ fn infer_static_return_tuple(
     Some(SolidityType::Custom(word_types.join(", ")))
 }
 
+fn address_literal(operation: &WrappedOpcode) -> bool {
+    let [WrappedInput::Raw(value)] = operation.inputs.as_slice() else { return false };
+    let address_mask = (U256::from(1u8) << 160) - U256::from(1u8);
+    match operation.opcode {
+        opcodes::PUSH20 => *value != address_mask,
+        opcodes::PUSH32 => {
+            *value >= U256::from(1u8) << 128 &&
+                *value < address_mask &&
+                (*value & value.wrapping_add(U256::from(1u8))) != U256::ZERO
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn argument_heuristic<'a>(
     function: &'a mut AnalyzedFunction,
     state: &'a State,
@@ -374,13 +388,9 @@ pub(crate) fn argument_heuristic<'a>(
                 {
                     function.returns = Some(SolidityType::Address);
                 }
-                // Single-word PUSH20 literal (e.g., Solidity `address immutable public`),
-                // excluding the 20-byte all-0xff bitmask.
+                // Address immutables can use a full PUSH32 with twelve zero bytes.
                 else if size == 32 &&
-                    return_memory_operations.len() == 1 &&
-                    return_memory_operations[0].operation.opcode == opcodes::PUSH20 &&
-                    return_memory_operations[0].value !=
-                        (U256::from(1u8) << 160) - U256::from(1u8)
+                    matches!(return_memory_operations.as_slice(), [frame] if address_literal(&frame.operation))
                 {
                     function.returns = Some(SolidityType::Address);
                 }
@@ -667,6 +677,29 @@ mod tests {
 
         let function = run_return_program(&bytecode).await;
         assert_eq!(function.returns, Some(SolidityType::Bytes.in_memory()));
+    }
+
+    #[tokio::test]
+    async fn infers_padded_push32_address_and_excludes_integer_and_mask() {
+        let address = [0x12; 20];
+        let mut word = [0; 32];
+        word[12..].copy_from_slice(&address);
+        for (word, expected) in [(word, true), ([0xff; 32], false), ([0; 32], false)] {
+            let mut bytecode = vec![opcodes::PUSH32];
+            bytecode.extend(word);
+            bytecode.extend([
+                opcodes::PUSH0,
+                opcodes::MSTORE,
+                opcodes::PUSH1,
+                32,
+                opcodes::PUSH0,
+                opcodes::RETURN,
+            ]);
+            assert_eq!(
+                run_return_program(&bytecode).await.returns == Some(SolidityType::Address),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
