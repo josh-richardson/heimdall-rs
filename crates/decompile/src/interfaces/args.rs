@@ -34,6 +34,12 @@ pub struct DecompilerArgs {
     #[clap(long = "skip-resolving")]
     pub skip_resolving: bool,
 
+    /// Discover standard proxy implementations and diamond facets, and decompile single
+    /// implementations available via RPC.
+    #[clap(long)]
+    #[builder(default)]
+    pub follow_proxies: bool,
+
     /// Check emitted logs for an unambiguous indexed event layout (disabled by default).
     #[clap(long)]
     #[builder(default)]
@@ -122,23 +128,31 @@ impl DecompilerArgs {
     /// If `hardfork` is set to `Auto`, attempts to detect the hardfork based on the
     /// contract's creation block. If detection fails, falls back to `Latest`.
     pub async fn get_hardfork(&self) -> HardFork {
+        self.get_hardfork_for_address(None).await
+    }
+
+    pub(crate) async fn get_hardfork_for_address(&self, address: Option<Address>) -> HardFork {
         if self.hardfork != HardFork::Auto {
             return self.hardfork;
         }
 
-        match self.detect_hardfork_from_creation_block().await {
+        let address = address.or_else(|| self.target.parse().ok());
+        match self.detect_hardfork_from_creation_block(address).await {
             Some(fork) => fork,
             None => HardFork::Latest,
         }
     }
 
     /// Attempts to detect the hardfork based on the contract's creation block.
-    async fn detect_hardfork_from_creation_block(&self) -> Option<HardFork> {
+    async fn detect_hardfork_from_creation_block(
+        &self,
+        address: Option<Address>,
+    ) -> Option<HardFork> {
         if self.rpc_url.is_empty() {
             return None;
         }
 
-        let address: Address = self.target.parse().ok()?;
+        let address = address?;
         let chain_id = heimdall_common::ether::rpc::chain_id(&self.rpc_url).await.ok()?;
         let creation_block = self.get_creation_block(address, chain_id).await?;
 
@@ -174,6 +188,7 @@ impl DecompilerArgsBuilder {
             rpc_url: Some(String::new()),
             default: Some(true),
             skip_resolving: Some(false),
+            follow_proxies: Some(false),
             indexed_log_check: Some(false),
             indexed_log_address: Some(None),
             indexed_log_from_block: Some(None),
@@ -196,6 +211,17 @@ impl DecompilerArgsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_following_is_opt_in_for_cli_and_library() {
+        let cli = DecompilerArgs::try_parse_from(["decompile", "0x00"]).unwrap();
+        let enabled =
+            DecompilerArgs::try_parse_from(["decompile", "0x00", "--follow-proxies"]).unwrap();
+        let library = DecompilerArgsBuilder::new().target("0x00".to_string()).build().unwrap();
+        assert!(!cli.follow_proxies);
+        assert!(enabled.follow_proxies);
+        assert!(!library.follow_proxies);
+    }
 
     #[test]
     fn indexed_log_lookup_is_opt_in_for_cli_and_library() {

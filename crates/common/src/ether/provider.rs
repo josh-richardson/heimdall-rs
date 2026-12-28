@@ -2,11 +2,11 @@
 use alloy::{
     eips::BlockId,
     network::Ethereum,
-    primitives::{Address, TxHash},
+    primitives::{Address, Bytes, TxHash, U256},
     providers::{ext::TraceApi, Provider, ProviderBuilder, RootProvider},
     rpc::types::{
         trace::parity::{TraceResults, TraceResultsWithTransactionHash, TraceType},
-        Filter, Log, Transaction,
+        Filter, Log, Transaction, TransactionRequest,
     },
 };
 use eyre::Result;
@@ -50,6 +50,17 @@ impl MultiTransportProvider {
     /// Get the bytecode at the given address at a specific block.
     pub async fn get_code_at_block(&self, address: Address, block: BlockId) -> Result<Vec<u8>> {
         Ok(self.provider.get_code_at(address).block_id(block).await?.to_vec())
+    }
+
+    /// Read a storage word from the given address at the latest block.
+    pub async fn get_storage_at(&self, address: Address, slot: U256) -> Result<U256> {
+        Ok(self.provider.get_storage_at(address, slot).await?)
+    }
+
+    /// Simulate a read-only call to an address at the latest block.
+    pub async fn call(&self, address: Address, calldata: Bytes) -> Result<Bytes> {
+        let request = TransactionRequest::default().to(address).input(calldata.into());
+        Ok(self.provider.call(request).block(BlockId::latest()).await?)
     }
 
     /// Get the transaction by hash.

@@ -8,7 +8,7 @@ use super::source::{
     unique_getter, StorageVariable,
 };
 use crate::{
-    core::{analyze::AnalyzerType, types::SolidityType},
+    core::{analyze::AnalyzerType, types::SolidityType, ProxyMetadata},
     interfaces::AnalyzedFunction,
 };
 
@@ -67,6 +67,7 @@ pub(crate) fn build_report(
     storage_variables: &HashMap<String, StorageVariable>,
     abi: &JsonAbi,
     source: Option<&str>,
+    proxy: Option<&ProxyMetadata>,
 ) -> eyre::Result<Value> {
     let redundant_aliases = deduplicated_storage_aliases(storage_variables, functions);
     let mut renames = redundant_aliases.clone();
@@ -182,7 +183,7 @@ pub(crate) fn build_report(
     };
     Ok(json!({
         "schema_version": 1,
-        "proxy": null,
+        "proxy": proxy,
         "functions": functions,
         "storage": storage,
         "events": entries("event"),

@@ -6,6 +6,7 @@ pub(crate) mod ir;
 pub(crate) mod memory;
 pub(crate) mod out;
 pub(crate) mod postprocess;
+mod proxy;
 pub(crate) mod resolve;
 pub(crate) mod types;
 pub(crate) mod verify;
@@ -51,6 +52,8 @@ use crate::{
 };
 use tracing::{debug, info, warn};
 
+pub use proxy::{CwiaAbiWord, ProxyFacet, ProxyKind, ProxyMetadata};
+
 #[derive(Debug, Clone)]
 /// Result of a successful decompile operation
 ///
@@ -67,6 +70,8 @@ pub struct DecompileResult {
     pub verification: BTreeMap<String, verify::VerifyReport>,
     /// Versioned machine-readable analysis, including function status and source.
     pub report: serde_json::Value,
+    /// Proxy discovery metadata when enabled and a supported proxy was identified.
+    pub proxy: Option<ProxyMetadata>,
 }
 
 /// Decompiles EVM bytecode into higher-level Solidity-like code
@@ -83,6 +88,11 @@ pub struct DecompileResult {
 ///
 /// A DecompileResult containing the decompiled source (if requested) and the ABI
 pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
+    // Keep the pipeline's nested async state out of the caller's future.
+    Box::pin(decompile_inner(args)).await
+}
+
+async fn decompile_inner(args: DecompilerArgs) -> Result<DecompileResult, Error> {
     // init
     let start_time = Instant::now();
     let mut all_resolved_events: HashMap<String, ResolvedLog> = HashMap::new();
@@ -117,14 +127,9 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             .map_err(|e| Error::Eyre(eyre!("caching signatures from ABI failed: {}", e)))?;
     }
 
-    // Resolve hardfork (handles Auto detection if needed)
-    let start_hardfork_resolve = Instant::now();
-    let hardfork = args.get_hardfork().await;
-    debug!("resolved hardfork: {} (took {:?})", hardfork, start_hardfork_resolve.elapsed());
-
     // get the bytecode from the target
     let start_fetch_time = Instant::now();
-    let contract_bytecode = args
+    let mut contract_bytecode = args
         .get_bytecode()
         .await
         .map_err(|e| Error::FetchError(format!("fetching target bytecode failed: {e}")))?;
@@ -138,6 +143,25 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             `--etherscan_api_key <YOUR_KEY>`"
         )));
     }
+
+    let mut proxy = None;
+    if args.follow_proxies {
+        let (metadata, implementation_code) =
+            proxy::resolve(&contract_bytecode, args.target.parse().ok(), &args.rpc_url).await;
+        if let Some(code) = implementation_code {
+            contract_bytecode = code;
+        }
+        proxy = metadata;
+    }
+
+    // Auto hardfork detection follows the creation block of the code being analyzed.
+    let start_hardfork_resolve = Instant::now();
+    let implementation = proxy
+        .as_ref()
+        .filter(|metadata| metadata.followed)
+        .and_then(|metadata| metadata.implementation);
+    let hardfork = args.get_hardfork_for_address(implementation).await;
+    debug!("resolved hardfork: {} (took {:?})", hardfork, start_hardfork_resolve.elapsed());
 
     // perform versioning and compiler heuristics
     let (compiler, _version) = detect_compiler(&contract_bytecode);
@@ -445,7 +469,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
         warn!("indexed log lookup failed; retaining inferred event layouts");
     }
     let abi_with_details = build_abi_with_details(&abi, &analyzed_functions)?;
-    let source = build_source(
+    let mut source = build_source(
         &analyzed_functions,
         &all_resolved_errors,
         &all_resolved_events,
@@ -459,13 +483,18 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
 
     debug!("decompilation took {:?}", start_time.elapsed());
 
+    if let (Some(source), Some(proxy)) = (&mut source, &proxy) {
+        source.insert_str(0, &proxy.source_note());
+    }
+
     let report = out::report::build_report(
         &analyzed_functions,
         &storage_variables,
         &abi,
         source.as_deref(),
+        proxy.as_ref(),
     )?;
-    Ok(DecompileResult { source, abi, abi_with_details, verification, report })
+    Ok(DecompileResult { source, abi, abi_with_details, verification, proxy, report })
 }
 
 #[cfg(test)]

@@ -189,8 +189,13 @@ async fn main() -> Result<()> {
                 .await
                 .map_err(|e| eyre!("failed to decompile bytecode: {}", e))?;
 
+            let proxy_json = result.proxy.as_ref().map(serde_json::to_string_pretty).transpose()?;
+
             if cmd.output == "print" {
                 let mut output_str = String::new();
+                if let Some(proxy) = proxy_json {
+                    output_str.push_str(&format!("Proxy:\n\n{proxy}\n\n"));
+                }
                 output_str
                     .push_str(&format!("ABI:\n\n{}\n", serde_json::to_string_pretty(&result.abi)?));
 
@@ -210,6 +215,19 @@ async fn main() -> Result<()> {
 
                 write_file(&output_path, &serde_json::to_string_pretty(&result.abi)?)
                     .map_err(|e| eyre!("failed to write ABI: {}", e))?;
+
+                if let Some(proxy) = proxy_json {
+                    let filename = if cmd.name.is_empty() {
+                        "proxy.json".to_string()
+                    } else {
+                        format!("{}-proxy.json", cmd.name)
+                    };
+                    let output_path =
+                        build_output_path(&cmd.output, &cmd.target, &cmd.rpc_url, &filename)
+                            .await?;
+                    write_file(&output_path, &proxy)
+                        .map_err(|e| eyre!("failed to write proxy metadata: {}", e))?;
+                }
 
                 // write the contract source
                 if let Some(source) = &result.source {

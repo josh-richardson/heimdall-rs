@@ -16,7 +16,7 @@ mod utils;
 pub use core::{
     decompile,
     verify::{VerifyMismatch, VerifyReport},
-    DecompileResult,
+    CwiaAbiWord, DecompileResult, ProxyFacet, ProxyKind, ProxyMetadata,
 };
 pub use error::Error;
 pub use heimdall_vm::core::hardfork::HardFork;
