@@ -32,7 +32,7 @@ fn capture_keccak(expr: &mut Expr, state: &PostprocessorState) {
 
 fn resolve_keccak(expr: &mut Expr, state: &PostprocessorState) {
     let original = expr.clone();
-    let Expr::Keccak { preimage, .. } = expr else { return };
+    let Expr::Keccak { preimage: preimage @ None, .. } = expr else { return };
     if let Some(known) = state.keccak_preimages.get(&original).and_then(|values| values.last()) {
         *preimage = Some(known.clone());
     } else {
@@ -43,6 +43,7 @@ fn resolve_keccak(expr: &mut Expr, state: &PostprocessorState) {
 fn path_from_keccak(expr: &Expr) -> Option<StoragePath> {
     let Expr::Keccak { preimage: Some(words), .. } = expr else { return None };
     match words.as_slice() {
+        [Expr::Call { callee, .. }] if callee == "abi.encodePacked" => None,
         [root] => Some(StoragePath::DynamicArray {
             parent: Box::new(path_from_slot(root.clone())),
             index: Box::new(Expr::Literal(U256::ZERO)),
@@ -85,6 +86,7 @@ fn path_from_slot(slot: Expr) -> StoragePath {
         for (hash, offset) in [(&**lhs, &**rhs), (&**rhs, &**lhs)] {
             let Expr::Keccak { preimage: Some(words), .. } = hash else { continue };
             match words.as_slice() {
+                [Expr::Call { callee, .. }] if callee == "abi.encodePacked" => {}
                 [root] => return array_path(root, offset),
                 [key, root] => {
                     let parent = StoragePath::Mapping {

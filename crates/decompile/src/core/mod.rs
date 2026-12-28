@@ -3,6 +3,7 @@ mod canonical;
 pub(crate) mod control_flow;
 mod event_logs;
 pub(crate) mod ir;
+pub(crate) mod memory;
 pub(crate) mod out;
 pub(crate) mod postprocess;
 pub(crate) mod resolve;
@@ -16,7 +17,7 @@ use eyre::eyre;
 use hashbrown::HashMap;
 use heimdall_common::{
     ether::{
-        compiler::detect_compiler,
+        compiler::{detect_compiler, Compiler},
         signatures::{
             cache_signatures_from_abi, score_signature, ResolvedError, ResolvedFunction,
             ResolvedLog,
@@ -132,7 +133,8 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
     }
 
     // perform versioning and compiler heuristics
-    let (_compiler, _version) = detect_compiler(&contract_bytecode);
+    let (compiler, _version) = detect_compiler(&contract_bytecode);
+    let solidity_allocator = compiler == Compiler::Solc;
 
     // create a new EVM instance. we will use this for finding function selectors,
     // performing symbolic execution, and more.
@@ -221,7 +223,8 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
                 analyzer_type,
                 args.skip_resolving,
                 AnalyzedFunction::new(&selector, selector == "fallback"),
-            );
+            )
+            .with_solidity_allocator(solidity_allocator);
 
             // analyze the symbolic execution trace
             let mut analyzed_function = analyzer.analyze(trace_root).await?;

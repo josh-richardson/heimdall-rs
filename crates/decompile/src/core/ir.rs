@@ -241,8 +241,20 @@ impl Expr {
     }
 
     pub(crate) fn from_opcode(opcode: &WrappedOpcode) -> Self {
-        let input = |index: usize| {
-            opcode.inputs.get(index).map(Self::from_input).unwrap_or_else(|| Self::raw("unknown"))
+        Self::from_opcode_with(opcode, &|_| None)
+    }
+
+    pub(crate) fn from_opcode_with(
+        opcode: &WrappedOpcode,
+        resolve: &impl Fn(&WrappedOpcode) -> Option<Self>,
+    ) -> Self {
+        if let Some(value) = resolve(opcode) {
+            return value;
+        }
+        let input = |index: usize| match opcode.inputs.get(index) {
+            Some(WrappedInput::Raw(value)) => Self::Literal(*value),
+            Some(WrappedInput::Opcode(opcode)) => Self::from_opcode_with(opcode, resolve),
+            None => Self::raw("unknown"),
         };
         let binary = |op, lhs, rhs| Self::binary(op, input(lhs), input(rhs));
 
@@ -331,13 +343,6 @@ impl Expr {
                 member: "codehash".to_string(),
             },
             _ => Self::raw(opcode.solidify()),
-        }
-    }
-
-    fn from_input(input: &WrappedInput) -> Self {
-        match input {
-            WrappedInput::Raw(value) => Self::Literal(*value),
-            WrappedInput::Opcode(opcode) => Self::from_opcode(opcode),
         }
     }
 
@@ -667,10 +672,19 @@ impl Expr {
             }
             Self::Member { base, member } => format!("{}.{}", base.render(), member),
             Self::Keccak { offset, size, preimage } => match preimage {
-                Some(values) => format!(
-                    "keccak256({})",
-                    values.iter().map(Self::render).collect::<Vec<_>>().join(", ")
-                ),
+                Some(values) => match values.as_slice() {
+                    [value @ Self::Call { callee, .. }] if callee == "abi.encodePacked" => {
+                        format!("keccak256({})", value.render())
+                    }
+                    _ => format!(
+                        "keccak256(abi.encode({}))",
+                        values
+                            .iter()
+                            .map(|value| format!("uint256({})", value.render()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
                 None => format!(
                     "keccak256(memory[{}:{}])",
                     offset.render(),

@@ -12,7 +12,7 @@ use tracing::debug;
 use crate::{
     core::{
         analyze::{AnalyzerState, AnalyzerType},
-        ir::{Expr, Statement},
+        ir::{BinaryOp, Expr, Statement},
         types::SolidityType,
     },
     interfaces::{AnalyzedFunction, CalldataFrame, StorageFrame, TypeHeuristic},
@@ -46,11 +46,9 @@ fn is_static_size_expr(op: &WrappedOpcode) -> bool {
             WrappedInput::Raw(_) => true,
             WrappedInput::Opcode(inner) => is_static_size_expr(inner),
         }),
-        opcodes::MLOAD => op
-            .inputs
-            .first()
-            .and_then(constant_input)
-            .is_some_and(|slot| slot == U256::from(0x40)),
+        opcodes::MLOAD => {
+            op.inputs.first().and_then(constant_input).is_some_and(|slot| slot == U256::from(0x40))
+        }
         _ => false,
     }
 }
@@ -292,7 +290,29 @@ pub(crate) fn argument_heuristic<'a>(
 
                 // add the return statement to the function logic
                 if analyzer_state.analyzer_type == AnalyzerType::Solidity {
-                    let value = if return_memory_operations.len() <= 1 {
+                    let offset_op = &state.last_instruction.input_operations[0];
+                    let size_op = &state.last_instruction.input_operations[1];
+                    let value = if let Some(memory) = &analyzer_state.trace_memory {
+                        match memory.read(offset_op, size_op) {
+                            Some(span) => match span.words().as_deref() {
+                                Some([]) => Expr::Empty,
+                                Some([word]) => word.clone(),
+                                Some(words) => Expr::Call {
+                                    callee: "abi.encodePacked".to_string(),
+                                    args: words.to_vec(),
+                                },
+                                None => span.packed(),
+                            },
+                            None => {
+                                let offset = memory.expr(offset_op);
+                                Expr::slice(
+                                    "memory",
+                                    offset.clone(),
+                                    Expr::binary(BinaryOp::Add, offset, memory.expr(size_op)),
+                                )
+                            }
+                        }
+                    } else if return_memory_operations.len() <= 1 {
                         return_memory_operations
                             .first()
                             .map(|frame| Expr::from_opcode(&frame.operation))
@@ -514,6 +534,7 @@ mod tests {
             analyzer_type: AnalyzerType::Abi,
             skip_resolving: true,
             memory_reads: Vec::new(),
+            trace_memory: None,
         };
         while vm.exitcode == 255 {
             let state = vm.step().unwrap();
@@ -565,6 +586,7 @@ mod tests {
             analyzer_type: AnalyzerType::Solidity,
             skip_resolving: true,
             memory_reads: Vec::new(),
+            trace_memory: None,
         };
         while vm.exitcode == 255 {
             let state = vm.step().unwrap();

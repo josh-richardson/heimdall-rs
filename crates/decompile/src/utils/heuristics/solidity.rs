@@ -16,29 +16,29 @@ use crate::{
 pub(crate) fn solidity_heuristic<'a>(
     function: &'a mut AnalyzedFunction,
     state: &'a State,
-    _analyzer_state: &'a mut AnalyzerState,
+    analyzer_state: &'a mut AnalyzerState,
 ) -> BoxFuture<'a, Result<(), Error>> {
     Box::pin(async move {
         let instruction = &state.last_instruction;
 
         match instruction.opcode {
             // SHA3: retain a point-in-time memory snapshot for storage-path recovery.
-            0x20 => {
+            0x20 if analyzer_state.trace_memory.is_none() => {
                 function.push_statement(Statement::KeccakSnapshot(Expr::Keccak {
-                    offset: Box::new(Expr::from_opcode(&instruction.input_operations[0])),
-                    size: Box::new(Expr::from_opcode(&instruction.input_operations[1])),
+                    offset: Box::new(analyzer_state.expr(&instruction.input_operations[0])),
+                    size: Box::new(analyzer_state.expr(&instruction.input_operations[1])),
                     preimage: None,
                 }));
             }
 
             // CALLDATACOPY
             0x37 => {
-                let source_offset = Expr::from_opcode(&instruction.input_operations[1]);
-                let size = Expr::from_opcode(&instruction.input_operations[2]);
+                let source_offset = analyzer_state.expr(&instruction.input_operations[1]);
+                let size = analyzer_state.expr(&instruction.input_operations[2]);
                 function.push_statement(Statement::Assign {
                     target: Expr::index(
                         "memory",
-                        Expr::from_opcode(&instruction.input_operations[0]),
+                        analyzer_state.expr(&instruction.input_operations[0]),
                     ),
                     value: Expr::slice(
                         "msg.data",
@@ -50,12 +50,12 @@ pub(crate) fn solidity_heuristic<'a>(
 
             // CODECOPY
             0x39 => {
-                let source_offset = Expr::from_opcode(&instruction.input_operations[1]);
-                let size = Expr::from_opcode(&instruction.input_operations[2]);
+                let source_offset = analyzer_state.expr(&instruction.input_operations[1]);
+                let size = analyzer_state.expr(&instruction.input_operations[2]);
                 function.push_statement(Statement::Assign {
                     target: Expr::index(
                         "memory",
-                        Expr::from_opcode(&instruction.input_operations[0]),
+                        analyzer_state.expr(&instruction.input_operations[0]),
                     ),
                     value: Expr::slice(
                         "this.code",
@@ -67,20 +67,20 @@ pub(crate) fn solidity_heuristic<'a>(
 
             // EXTCODECOPY
             0x3C => {
-                let source_offset = Expr::from_opcode(&instruction.input_operations[2]);
-                let size = Expr::from_opcode(&instruction.input_operations[3]);
+                let source_offset = analyzer_state.expr(&instruction.input_operations[2]);
+                let size = analyzer_state.expr(&instruction.input_operations[3]);
                 function.push_statement(Statement::Assign {
                     target: Expr::index(
                         "memory",
-                        Expr::from_opcode(&instruction.input_operations[1]),
+                        analyzer_state.expr(&instruction.input_operations[1]),
                     ),
                     value: Expr::Slice {
                         base: Box::new(Expr::Member {
                             base: Box::new(Expr::Cast {
                                 ty: SolidityType::Address,
-                                value: Box::new(Expr::from_opcode(
-                                    &instruction.input_operations[0],
-                                )),
+                                value: Box::new(
+                                    analyzer_state.expr(&instruction.input_operations[0]),
+                                ),
                             }),
                             member: "code".to_string(),
                         }),
@@ -98,19 +98,37 @@ pub(crate) fn solidity_heuristic<'a>(
 
                 // add the mstore to the function's memory map
                 function.memory.insert(key, StorageFrame { operation, value });
-                function.push_statement(Statement::Assign {
-                    target: Expr::index("memory", Expr::Literal(key)),
-                    value: Expr::from_opcode(&instruction.input_operations[1]),
-                });
+                let offset = &instruction.input_operations[0];
+                let destination = analyzer_state.trace_memory.as_ref().map_or_else(
+                    || Expr::Literal(key),
+                    |memory| {
+                        memory.address(offset).map_or_else(
+                            || memory.expr(offset),
+                            |offset| Expr::Literal(U256::from(offset)),
+                        )
+                    },
+                );
+                let value = analyzer_state.expr(&instruction.input_operations[1]);
+                let statement =
+                    if instruction.opcode == 0x52 && matches!(destination, Expr::Literal(_)) {
+                        Statement::Assign { target: Expr::index("memory", destination), value }
+                    } else {
+                        Statement::Expression(Expr::Call {
+                            callee: if instruction.opcode == 0x52 { "mstore" } else { "mstore8" }
+                                .to_string(),
+                            args: vec![destination, value],
+                        })
+                    };
+                function.push_statement(statement);
             }
 
             // SSTORE
             0x55 => {
                 function.push_statement(Statement::Assign {
                     target: Expr::StorageAccess(Box::new(StoragePath::Slot {
-                        slot: Box::new(Expr::from_opcode(&instruction.input_operations[0])),
+                        slot: Box::new(analyzer_state.expr(&instruction.input_operations[0])),
                     })),
-                    value: Expr::from_opcode(&instruction.input_operations[1]),
+                    value: analyzer_state.expr(&instruction.input_operations[1]),
                 });
             }
 
@@ -122,9 +140,9 @@ pub(crate) fn solidity_heuristic<'a>(
                 function.push_statement(Statement::Assign {
                     target: Expr::index(
                         "transient",
-                        Expr::from_opcode(&instruction.input_operations[0]),
+                        analyzer_state.expr(&instruction.input_operations[0]),
                     ),
-                    value: Expr::from_opcode(&instruction.input_operations[1]),
+                    value: analyzer_state.expr(&instruction.input_operations[1]),
                 });
             }
 
@@ -137,7 +155,11 @@ pub(crate) fn solidity_heuristic<'a>(
                     } else {
                         "create".to_string()
                     },
-                    args: instruction.input_operations.iter().map(Expr::from_opcode).collect(),
+                    args: instruction
+                        .input_operations
+                        .iter()
+                        .map(|op| analyzer_state.expr(op))
+                        .collect(),
                 });
             }
 
@@ -191,7 +213,7 @@ pub(crate) fn solidity_heuristic<'a>(
                                     let arg = if let Some(frame) =
                                         function.memory.get(&U256::from(mem_offset))
                                     {
-                                        Expr::from_opcode(&frame.operation)
+                                        analyzer_state.expr(&frame.operation)
                                     } else {
                                         let data_start = 4 + i * 32;
                                         let data_end = data_start + 32;
@@ -218,7 +240,7 @@ pub(crate) fn solidity_heuristic<'a>(
             0xff => {
                 function.push_statement(Statement::Expression(Expr::Call {
                     callee: "selfdestruct".to_string(),
-                    args: vec![Expr::from_opcode(&instruction.input_operations[0])],
+                    args: vec![analyzer_state.expr(&instruction.input_operations[0])],
                 }));
             }
 
@@ -246,6 +268,7 @@ mod tests {
             analyzer_type: AnalyzerType::Solidity,
             skip_resolving: true,
             memory_reads: vec![],
+            trace_memory: None,
         }
     }
 
@@ -317,10 +340,8 @@ mod tests {
 
         let mut function = AnalyzedFunction::new("12345678", false);
         // Simulate symbolic arg0 stored at revert offset + 4 (0x84).
-        let arg0_op = WrappedOpcode::new(
-            opcodes::CALLDATALOAD,
-            vec![WrappedInput::Raw(U256::from(4u8))],
-        );
+        let arg0_op =
+            WrappedOpcode::new(opcodes::CALLDATALOAD, vec![WrappedInput::Raw(U256::from(4u8))]);
         function.memory.insert(
             U256::from(0x84u8),
             StorageFrame { operation: arg0_op, value: U256::from(0x42u8) },

@@ -1,9 +1,6 @@
-use alloy::primitives::U256;
-use heimdall_vm::core::opcodes::WrappedOpcode;
-
 use crate::{
     core::{
-        ir::{Expr, Statement},
+        ir::{BinaryOp, Expr, Statement},
         types::SolidityType,
     },
     interfaces::StorageFrame,
@@ -16,11 +13,13 @@ use crate::{
 /// Once a precompile has been detected, this function returns a structured source-level call.
 /// TODO: move to common
 pub(crate) fn decode_precompile(
-    precompile_address: U256,
+    precompile_address: &Expr,
     extcalldata_memory: &[StorageFrame],
-    return_data_offset: &WrappedOpcode,
+    return_data_offset: Expr,
+    return_data_size: Option<Expr>,
 ) -> Option<Statement> {
-    let address: usize = precompile_address.try_into().unwrap_or(usize::MAX);
+    let Expr::Literal(address) = precompile_address else { return None };
+    let address = usize::try_from(*address).ok()?;
     let (ty, callee) = match address {
         1 => (SolidityType::Address, "ecrecover"),
         2 => (SolidityType::Bytes, "sha256"),
@@ -28,15 +27,16 @@ pub(crate) fn decode_precompile(
         _ => return None,
     };
 
-    Some(Statement::DeclareAssign {
-        ty,
-        target: Expr::index("memory", Expr::from_opcode(return_data_offset)),
-        value: Expr::Call {
-            callee: callee.to_string(),
-            args: extcalldata_memory
-                .iter()
-                .map(|frame| Expr::from_opcode(&frame.operation))
-                .collect(),
-        },
+    let value = Expr::Call {
+        callee: callee.to_string(),
+        args: extcalldata_memory.iter().map(|frame| Expr::from_opcode(&frame.operation)).collect(),
+    };
+    Some(if let Some(size) = return_data_size {
+        // A later opaque MLOAD or RETURN still observes the precompile's output buffer.
+        // Using a slice preserves the memory write through the local-variable passes.
+        let end = Expr::binary(BinaryOp::Add, return_data_offset.clone(), size);
+        Statement::Assign { target: Expr::slice("memory", return_data_offset, end), value }
+    } else {
+        Statement::DeclareAssign { ty, target: Expr::index("memory", return_data_offset), value }
     })
 }

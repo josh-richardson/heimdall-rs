@@ -3,7 +3,7 @@ mod util;
 
 use crate::{
     core::{
-        opcodes::{self, JUMPDEST, JUMPI, PUSH0, PUSH1, PUSH32, WrappedInput, WrappedOpcode},
+        opcodes::{self, WrappedInput, WrappedOpcode, JUMPDEST, JUMPI, PUSH0, PUSH1, PUSH32},
         stack::Stack,
         vm::{State, VM},
     },
@@ -145,6 +145,9 @@ fn jumpdest_bitmap(bytecode: &[u8]) -> Vec<bool> {
 /// any nested calls that occur during execution (stored in the `children` field).
 #[derive(Clone, Debug, Default)]
 pub struct VMTrace {
+    /// Operations before selector entry that affect memory dataflow.
+    pub dispatcher_memory: Vec<crate::core::vm::Instruction>,
+
     /// The instruction pointer at the start of this trace
     pub instruction: u128,
 
@@ -193,12 +196,31 @@ impl VM {
     ) -> Result<(VMTrace, u32)> {
         self.calldata = decode_hex(selector)?;
         let mut dispatcher_non_payable = false;
+        let mut dispatcher_memory = Vec::new();
 
         // step through the bytecode until we reach the entry point
         while self.bytecode.len() >= self.instruction as usize && (self.instruction <= entry_point)
         {
             match self.step() {
                 Ok(state) => {
+                    if matches!(
+                        state.last_instruction.opcode,
+                        opcodes::MLOAD |
+                            opcodes::MSTORE |
+                            opcodes::MSTORE8 |
+                            opcodes::MCOPY |
+                            opcodes::SHA3 |
+                            opcodes::CALLDATACOPY |
+                            opcodes::CODECOPY |
+                            opcodes::EXTCODECOPY |
+                            opcodes::RETURNDATACOPY |
+                            opcodes::CALL |
+                            opcodes::CALLCODE |
+                            opcodes::DELEGATECALL |
+                            opcodes::STATICCALL
+                    ) {
+                        dispatcher_memory.push(state.last_instruction.clone());
+                    }
                     if state.last_instruction.opcode == JUMPI {
                         let jump_taken = state
                             .last_instruction
@@ -254,6 +276,7 @@ impl VM {
                 VMTrace {
                     instruction: self.instruction,
                     gas_used: self.gas_used,
+                    dispatcher_memory: Vec::new(),
                     operations: Vec::new(),
                     children: Vec::new(),
                     truncations: root_truncations,
@@ -262,6 +285,7 @@ impl VM {
             }
         };
         trace.dispatcher_non_payable |= dispatcher_non_payable;
+        trace.dispatcher_memory = dispatcher_memory;
         Ok((trace, branch_count))
     }
 
@@ -298,6 +322,7 @@ impl VM {
                 VMTrace {
                     instruction: self.instruction,
                     gas_used: self.gas_used,
+                    dispatcher_memory: Vec::new(),
                     operations: Vec::new(),
                     children: Vec::new(),
                     truncations: root_truncations,
@@ -335,6 +360,7 @@ impl VM {
         let mut vm_trace = VMTrace {
             instruction: vm.instruction,
             gas_used: 0,
+            dispatcher_memory: Vec::new(),
             operations: Vec::new(),
             children: Vec::new(),
             truncations: Vec::new(),

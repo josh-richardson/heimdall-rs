@@ -67,6 +67,42 @@ fn is_empty_call_data(operation: &WrappedOpcode, memory_reads: &[WrappedOpcode])
     })
 }
 
+fn symbolic_call_data(
+    analyzer: &AnalyzerState,
+    instruction: &heimdall_vm::core::vm::Instruction,
+    input_index: usize,
+    decoded: Option<(&str, &str, usize)>,
+) -> Option<(String, Vec<Expr>)> {
+    let memory = analyzer.trace_memory.as_ref()?;
+    let offset = &instruction.input_operations[input_index];
+    let size = &instruction.input_operations[input_index + 1];
+
+    if let Some(len) = memory.address(size).filter(|len| *len >= 4) {
+        if let Some(selector) = memory.read_at(offset, 0, 4).and_then(|span| span.literal_bytes()) {
+            if let Some(words) = memory.read_at(offset, 4, len - 4).and_then(|span| span.words()) {
+                let selector: String = selector.iter().map(|byte| format!("{byte:02x}")).collect();
+                let name = decoded
+                    .filter(|(name, sample_selector, arity)| {
+                        *sample_selector == selector &&
+                            *arity == words.len() &&
+                            !name.starts_with("Unresolved_")
+                    })
+                    .map_or_else(
+                        || format!("Unresolved_{selector}"),
+                        |(name, ..)| name.to_string(),
+                    );
+                return Some((name, words));
+            }
+        }
+    }
+
+    let data = memory.read(offset, size).map(|span| span.packed()).unwrap_or_else(|| {
+        let start = memory.expr(offset);
+        Expr::slice("memory", start.clone(), Expr::binary(BinaryOp::Add, start, memory.expr(size)))
+    });
+    Some((opcode_name(instruction.opcode).to_lowercase(), vec![data]))
+}
+
 pub(crate) fn extcall_heuristic<'a>(
     function: &'a mut AnalyzedFunction,
     state: &'a State,
@@ -75,7 +111,12 @@ pub(crate) fn extcall_heuristic<'a>(
     Box::pin(async move {
         let instruction = &state.last_instruction;
         let empty_call_data = matches!(instruction.opcode, opcodes::CALL | opcodes::CALLCODE) &&
-            is_empty_call_data(&instruction.input_operations[4], &analyzer_state.memory_reads);
+            (is_empty_call_data(&instruction.input_operations[4], &analyzer_state.memory_reads) ||
+                analyzer_state
+                    .trace_memory
+                    .as_ref()
+                    .and_then(|memory| memory.address(&instruction.input_operations[4])) ==
+                    Some(0));
 
         match instruction.opcode {
             opcodes::MLOAD => {
@@ -111,12 +152,12 @@ pub(crate) fn extcall_heuristic<'a>(
                     function.get_memory_range(instruction.inputs[3], instruction.inputs[4]);
                 let extcalldata =
                     memory.iter().map(|x| x.value.to_lower_hex()).collect::<Vec<String>>().join("");
-                let address = Expr::from_opcode(&instruction.input_operations[1]);
-                let value = Expr::from_opcode(&instruction.input_operations[2]);
+                let address = analyzer_state.expr(&instruction.input_operations[1]);
+                let value = analyzer_state.expr(&instruction.input_operations[2]);
 
                 // Empty concrete memory is not evidence of an empty call: symbolic calldata
                 // lengths evaluate to zero when executing with only the function selector.
-                let size = Expr::from_opcode(&instruction.input_operations[4]);
+                let size = analyzer_state.expr(&instruction.input_operations[4]);
                 if empty_call_data {
                     trace!(
                         "instruction {} ({}) indicates a value transfer",
@@ -146,15 +187,32 @@ pub(crate) fn extcall_heuristic<'a>(
                 .ok();
 
                 if let Some(precompile) = decode_precompile(
-                    instruction.inputs[1],
+                    &address,
                     &memory,
-                    &instruction.input_operations[5],
+                    analyzer_state.expr(&instruction.input_operations[5]),
+                    analyzer_state
+                        .trace_memory
+                        .as_ref()
+                        .map(|memory| memory.expr(&instruction.input_operations[6])),
                 ) {
                     function.push_statement(precompile);
                     return Ok(());
                 }
 
-                let (name, args) = if let Some(decoded) = decoded {
+                let (name, args) = if let Some(symbolic) = symbolic_call_data(
+                    analyzer_state,
+                    instruction,
+                    3,
+                    decoded.as_ref().and_then(|decoded| {
+                        Some((
+                            decoded.decoded.name.as_str(),
+                            extcalldata.trim_start_matches("0x").get(..8)?,
+                            decoded.decoded.inputs.len(),
+                        ))
+                    }),
+                ) {
+                    symbolic
+                } else if let Some(decoded) = decoded {
                     let start_slot = instruction.inputs[3] + U256::from(4);
                     (
                         decoded.decoded.name,
@@ -172,7 +230,7 @@ pub(crate) fn extcall_heuristic<'a>(
                             .collect(),
                     )
                 } else {
-                    let start = Expr::from_opcode(&instruction.input_operations[3]);
+                    let start = analyzer_state.expr(&instruction.input_operations[3]);
                     let name = extcalldata
                         .get(2..10)
                         .map(|selector| format!("Unresolved_{selector}"))
@@ -192,7 +250,7 @@ pub(crate) fn extcall_heuristic<'a>(
                     function: name,
                     args,
                     gas: (instruction.input_operations[0] != w_gas!())
-                        .then(|| Expr::from_opcode(&instruction.input_operations[0])),
+                        .then(|| analyzer_state.expr(&instruction.input_operations[0])),
                     value: (instruction.input_operations[2] != w_push0!()).then_some(value),
                     comment: Some(opcode_name(instruction.opcode).to_lowercase()),
                 });
@@ -207,7 +265,7 @@ pub(crate) fn extcall_heuristic<'a>(
                     .map(|x| x.value.to_lower_hex().trim_start_matches("0x").to_owned())
                     .collect::<Vec<String>>()
                     .join("");
-                let address = Expr::from_opcode(&instruction.input_operations[1]);
+                let address = analyzer_state.expr(&instruction.input_operations[1]);
 
                 let decoded = decode(
                     DecodeArgsBuilder::new()
@@ -221,15 +279,32 @@ pub(crate) fn extcall_heuristic<'a>(
                 .ok();
 
                 if let Some(precompile) = decode_precompile(
-                    instruction.inputs[1],
+                    &address,
                     &memory,
-                    &instruction.input_operations[4],
+                    analyzer_state.expr(&instruction.input_operations[4]),
+                    analyzer_state
+                        .trace_memory
+                        .as_ref()
+                        .map(|memory| memory.expr(&instruction.input_operations[5])),
                 ) {
                     function.push_statement(precompile);
                     return Ok(());
                 }
 
-                let (name, args) = if let Some(decoded) = decoded {
+                let (name, args) = if let Some(symbolic) = symbolic_call_data(
+                    analyzer_state,
+                    instruction,
+                    2,
+                    decoded.as_ref().and_then(|decoded| {
+                        Some((
+                            decoded.decoded.name.as_str(),
+                            extcalldata.trim_start_matches("0x").get(..8)?,
+                            decoded.decoded.inputs.len(),
+                        ))
+                    }),
+                ) {
+                    symbolic
+                } else if let Some(decoded) = decoded {
                     let start_slot = instruction.inputs[2] + U256::from(4);
                     (
                         decoded.decoded.name,
@@ -247,8 +322,8 @@ pub(crate) fn extcall_heuristic<'a>(
                             .collect(),
                     )
                 } else {
-                    let start = Expr::from_opcode(&instruction.input_operations[2]);
-                    let size = Expr::from_opcode(&instruction.input_operations[3]);
+                    let start = analyzer_state.expr(&instruction.input_operations[2]);
+                    let size = analyzer_state.expr(&instruction.input_operations[3]);
                     (
                         format!("Unresolved_{}", extcalldata.get(2..10).unwrap_or("")),
                         vec![Expr::slice(
@@ -264,7 +339,7 @@ pub(crate) fn extcall_heuristic<'a>(
                     function: name,
                     args,
                     gas: (instruction.input_operations[0] != w_gas!())
-                        .then(|| Expr::from_opcode(&instruction.input_operations[0])),
+                        .then(|| analyzer_state.expr(&instruction.input_operations[0])),
                     value: None,
                     comment: Some(opcode_name(instruction.opcode).to_lowercase()),
                 });
@@ -318,6 +393,7 @@ mod tests {
             analyzer_type: AnalyzerType::Solidity,
             skip_resolving: true,
             memory_reads: Vec::new(),
+            trace_memory: None,
         };
         extcall_heuristic(&mut function, &state, &mut analyzer_state)
             .await
@@ -395,6 +471,7 @@ mod tests {
             analyzer_type: AnalyzerType::Solidity,
             skip_resolving: true,
             memory_reads: Vec::new(),
+            trace_memory: None,
         };
         while vm.exitcode == 255 {
             let state = vm.step().unwrap();
