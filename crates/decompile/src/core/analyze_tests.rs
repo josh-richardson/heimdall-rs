@@ -47,7 +47,7 @@ fn state(pc: u128, opcode: u8, inputs: &[u64]) -> State {
 }
 
 fn trace(pc: u128, operations: Vec<State>) -> VMTrace {
-    VMTrace { instruction: pc, gas_used: 0, operations, children: Vec::new() }
+    VMTrace { instruction: pc, gas_used: 0, operations, children: Vec::new(), ..Default::default() }
 }
 
 fn branch(pc: u128, destination: u64, condition: WrappedOpcode, children: Vec<VMTrace>) -> VMTrace {

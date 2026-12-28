@@ -106,6 +106,11 @@ pub(crate) async fn build_source(
         // get the function header
         function_source.extend(get_function_header(f));
         function_source.extend(f.logic.clone());
+        if analyzer_type == AnalyzerType::Solidity && !f.truncations.is_empty() {
+            for truncation in &f.truncations {
+                function_source.push(format!("// WARNING: incomplete decompilation ({truncation})"));
+            }
+        }
         function_source.push("}".to_string());
 
         let imbalance = get_indentation_imbalance(&function_source);

@@ -4,7 +4,10 @@ use hashbrown::{HashMap, HashSet};
 
 use alloy::primitives::U256;
 use heimdall_common::ether::signatures::ResolvedFunction;
-use heimdall_vm::core::{opcodes::WrappedOpcode, types::byte_size_to_type};
+use heimdall_vm::{
+    core::{opcodes::WrappedOpcode, types::byte_size_to_type},
+    ext::exec::TraceTruncation,
+};
 
 use crate::core::{
     analyze::AnalyzerType,
@@ -51,6 +54,9 @@ pub(crate) struct AnalyzedFunction {
 
     /// stores decompiler notices
     pub notices: Vec<String>,
+
+    /// symbolic execution truncations observed while analyzing this function
+    pub truncations: Vec<TraceTruncation>,
 
     /// modifiers
     pub pure: bool,
@@ -127,6 +133,7 @@ impl AnalyzedFunction {
             errors: BTreeSet::new(),
             resolved_function: None,
             notices: Vec::new(),
+            truncations: Vec::new(),
             pure: true,
             view: true,
             payable: true,
@@ -176,6 +183,7 @@ impl AnalyzedFunction {
         }
 
         self.pure &&
+            self.truncations.is_empty() &&
             self.arguments.is_empty() &&
             !self.has_calldata_loads &&
             self.returns.is_some() &&

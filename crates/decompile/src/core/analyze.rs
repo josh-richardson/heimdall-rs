@@ -133,6 +133,14 @@ impl Analyzer {
             );
         }
 
+        // Propagate pre-entry dispatcher constraints (such as a top-level CALLVALUE guard).
+        if trace_root.dispatcher_non_payable {
+            self.function.payable = false;
+        }
+
+        // Record any reachable paths that were cut off (timeout, VM error, or loop heuristic).
+        self.function.truncations = trace_root.collect_truncations();
+
         // Register heuristics
         self.register_heuristics()?;
 
@@ -145,6 +153,21 @@ impl Analyzer {
 
         // Perform analysis
         self.analyze_inner(&trace_root, &mut analyzer_state).await?;
+
+        // Never infer `pure` or `view` when reachable paths were truncated: omitted code may
+        // read storage, check `msg.sender`, write state, or perform external calls.
+        if !self.function.truncations.is_empty() {
+            self.function.pure = false;
+            self.function.view = false;
+            let summary = self
+                .function
+                .truncations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.function.notices.push(format!("Incomplete decompilation: {summary}"));
+        }
 
         debug!(
             "analysis for '{}' completed in {:?}",

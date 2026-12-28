@@ -175,8 +175,10 @@ pub(crate) fn build_abi(
             };
 
             let error = Error { name, inputs };
-
-            abi.errors.insert(error.name.clone(), vec![error]);
+            let entry = abi.errors.entry(error.name.clone()).or_default();
+            if !entry.iter().any(|existing| existing.signature() == error.signature()) {
+                entry.push(error);
+            }
         });
 
         // add functions events
@@ -224,11 +226,16 @@ pub(crate) fn build_abi(
             };
 
             let event = Event { name, inputs, anonymous: event_selector.is_zero() };
-
-            abi.events.insert(event.name.clone(), vec![event]);
+            let entry = abi.events.entry(event.name.clone()).or_default();
+            if !entry.iter().any(|existing| existing.signature() == event.signature()) {
+                entry.push(event);
+            }
         });
 
-        abi.functions.insert(name, vec![function]);
+        let entry = abi.functions.entry(name).or_default();
+        if !entry.iter().any(|existing| existing.signature() == function.signature()) {
+            entry.push(function);
+        }
     });
 
     debug!("constructing abi took {:?}", start_time.elapsed());

@@ -45,6 +45,7 @@ pub(super) fn jump_stack_depth_less_than_max_stack_depth(
         key.pc == current_jump_frame.pc &&
             key.jumpdest == current_jump_frame.jumpdest &&
             key.calldata_heads == current_jump_frame.calldata_heads &&
+            key.continuations == current_jump_frame.continuations &&
             key.stack_depth > current_jump_frame.stack_depth
     }) {
         trace!(
@@ -358,6 +359,7 @@ mod tests {
             stack_depth: 3,
             jump_taken: true,
             calldata_heads: vec![U256::from(4)],
+            continuations: Vec::new(),
         };
         for prior in [
             current.clone(),

@@ -4,12 +4,19 @@ use hashbrown::HashSet;
 use crate::core::opcodes::{WrappedInput, WrappedOpcode, ADD, CALLDATALOAD, CALLDATASIZE};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Continuation {
+    Literal(usize),
+    Computed(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct JumpFrame {
     pub pc: u128,
     pub jumpdest: U256,
     pub stack_depth: usize,
     pub jump_taken: bool,
     pub calldata_heads: Vec<U256>,
+    pub continuations: Vec<Continuation>,
 }
 
 impl JumpFrame {
@@ -19,6 +26,7 @@ impl JumpFrame {
         stack_depth: usize,
         jump_taken: bool,
         condition: Option<&WrappedOpcode>,
+        continuations: Vec<Continuation>,
     ) -> Self {
         Self {
             pc,
@@ -26,6 +34,7 @@ impl JumpFrame {
             stack_depth,
             jump_taken,
             calldata_heads: condition.map(calldata_heads).unwrap_or_default(),
+            continuations,
         }
     }
 }
@@ -192,7 +201,7 @@ mod tests {
     }
 
     fn frame(condition: &WrappedOpcode) -> JumpFrame {
-        JumpFrame::new(100, U256::from(200), 8, false, Some(condition))
+        JumpFrame::new(100, U256::from(200), 8, false, Some(condition), Vec::new())
     }
 
     #[test]

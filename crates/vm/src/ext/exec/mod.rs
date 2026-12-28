@@ -3,12 +3,12 @@ mod util;
 
 use crate::{
     core::{
-        opcodes::{JUMPDEST, PUSH0, PUSH1, PUSH32},
+        opcodes::{self, JUMPDEST, JUMPI, PUSH0, PUSH1, PUSH32, WrappedInput, WrappedOpcode},
         stack::Stack,
         vm::{State, VM},
     },
     ext::exec::{
-        jump_frame::JumpFrame,
+        jump_frame::{Continuation, JumpFrame},
         util::{
             historical_diffs_approximately_equal, jump_condition_appears_recursive,
             jump_condition_contains_mutated_memory_access,
@@ -19,16 +19,49 @@ use crate::{
         },
     },
 };
+use alloy::primitives::U256;
 use eyre::Result;
 use hashbrown::HashMap;
 use heimdall_common::utils::strings::decode_hex;
 use std::time::Instant;
 use tracing::{trace, warn};
 
-#[derive(Eq, Hash, PartialEq)]
-enum Continuation {
-    Literal(usize),
-    Computed(u32),
+/// Reason why a symbolic execution path stopped without reaching a normal EVM exit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TraceTruncation {
+    /// Execution hit the configured timeout before completing this path.
+    Timeout {
+        /// Bytecode offset where execution timed out.
+        pc: u128,
+    },
+    /// A VM step error (such as stack underflow or invalid jump) aborted this path.
+    StepError {
+        /// Bytecode offset where the step failed.
+        pc: u128,
+        /// Human-readable error summary.
+        reason: String,
+    },
+    /// A loop-detection heuristic terminated this branch early.
+    LoopCutoff {
+        /// Bytecode offset of the `JUMPI` where execution was cut off.
+        pc: u128,
+        /// Target jumpdest of the `JUMPI`.
+        jumpdest: U256,
+        /// Heuristic name that triggered the cutoff.
+        heuristic: &'static str,
+    },
+}
+
+impl std::fmt::Display for TraceTruncation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { pc } => write!(f, "timeout at pc=0x{pc:x}"),
+            Self::StepError { pc, reason } => write!(f, "vm error ({reason}) at pc=0x{pc:x}"),
+            Self::LoopCutoff { pc, jumpdest, heuristic } => {
+                write!(f, "loop cutoff ({heuristic}) at pc=0x{pc:x} -> 0x{jumpdest:x}")
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,13 +71,13 @@ struct DecoderProgress {
 }
 
 impl DecoderProgress {
-    fn history(&mut self, vm: &VM, frame: &JumpFrame) -> &mut Vec<Stack> {
-        // Shared decoder callers carry return destinations on the stack. Computed values
+    fn continuations(&mut self, vm: &VM) -> Vec<Continuation> {
+        // Shared helper callers carry return destinations on the stack. Computed values
         // are identified by their producing instruction so an increasing loop counter
         // cannot create a new context each time it happens to point at a JUMPDEST.
         // Decode boundaries lazily once so PUSH data cannot masquerade as a continuation.
         let jumpdests = self.jumpdests.get_or_insert_with(|| jumpdest_bitmap(&vm.bytecode));
-        let continuations = vm
+        let mut continuations: Vec<Continuation> = vm
             .stack
             .stack
             .iter()
@@ -62,12 +95,25 @@ impl DecoderProgress {
                 })
             })
             .collect();
+        // Keep the top-most bounded suffix of return addresses so recursive self-calls
+        // still collapse into bounded contexts while distinct helper call sites stay separate.
+        const MAX_CONTINUATIONS: usize = 8;
+        if continuations.len() > MAX_CONTINUATIONS {
+            let start = continuations.len() - MAX_CONTINUATIONS;
+            continuations.drain(..start);
+        }
+        continuations
+    }
+
+    fn history(&mut self, vm: &VM, frame: &JumpFrame) -> &mut Vec<Stack> {
+        let continuations = self.continuations(vm);
         let context = JumpFrame {
             pc: frame.pc,
             jumpdest: frame.jumpdest,
             stack_depth: frame.stack_depth,
             jump_taken: frame.jump_taken,
             calldata_heads: Vec::new(),
+            continuations: Vec::new(),
         };
         self.histories.entry((context, continuations)).or_default()
     }
@@ -102,6 +148,31 @@ pub struct VMTrace {
 
     /// Child traces resulting from internal calls (CALL, DELEGATECALL, etc.)
     pub children: Vec<VMTrace>,
+
+    /// Truncation diagnostics observed on this trace node or its dropped child branches.
+    pub truncations: Vec<TraceTruncation>,
+
+    /// Whether the dispatcher rejected non-zero `CALLVALUE` before reaching this entry point.
+    pub dispatcher_non_payable: bool,
+}
+
+impl VMTrace {
+    /// Collects all unique truncation diagnostics across this trace subtree.
+    pub fn collect_truncations(&self) -> Vec<TraceTruncation> {
+        fn visit(node: &VMTrace, out: &mut Vec<TraceTruncation>) {
+            for t in &node.truncations {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+            for child in &node.children {
+                visit(child, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit(self, &mut out);
+        out
+    }
 }
 
 impl VM {
@@ -113,12 +184,37 @@ impl VM {
         timeout: Instant,
     ) -> Result<(VMTrace, u32)> {
         self.calldata = decode_hex(selector)?;
+        let mut dispatcher_non_payable = false;
 
         // step through the bytecode until we reach the entry point
         while self.bytecode.len() >= self.instruction as usize && (self.instruction <= entry_point)
         {
             match self.step() {
-                Ok(_) => {}
+                Ok(state) => {
+                    if state.last_instruction.opcode == JUMPI {
+                        let jump_taken = state
+                            .last_instruction
+                            .inputs
+                            .get(1)
+                            .map(|v| !v.is_zero())
+                            .unwrap_or(false);
+                        let cond = state.last_instruction.input_operations.get(1);
+                        let is_callvalue = |op: &WrappedOpcode| op.opcode == opcodes::CALLVALUE;
+                        let is_iszero_callvalue = |op: &WrappedOpcode| {
+                            op.opcode == opcodes::ISZERO &&
+                                matches!(
+                                    op.inputs.as_slice(),
+                                    [WrappedInput::Opcode(inner)] if inner.opcode == opcodes::CALLVALUE
+                                )
+                        };
+                        if cond.is_some_and(|op| {
+                            (is_iszero_callvalue(op) && jump_taken) ||
+                                (is_callvalue(op) && !jump_taken)
+                        }) {
+                            dispatcher_non_payable = true;
+                        }
+                    }
+                }
                 Err(e) => {
                     warn!("failed to reach entry point for selector 0x{}: {:?}", selector, e);
                     return Err(e);
@@ -135,11 +231,13 @@ impl VM {
 
         // the VM is at the function entry point, begin tracing
         let mut branch_count = 0;
-        let trace = match self.recursive_map(
+        let mut root_truncations = Vec::new();
+        let mut trace = match self.recursive_map(
             &mut branch_count,
             &mut HashMap::new(),
             &mut DecoderProgress::default(),
             &timeout,
+            &mut root_truncations,
         )? {
             Some(trace) => trace,
             None => {
@@ -149,9 +247,12 @@ impl VM {
                     gas_used: self.gas_used,
                     operations: Vec::new(),
                     children: Vec::new(),
+                    truncations: root_truncations,
+                    dispatcher_non_payable,
                 }
             }
         };
+        trace.dispatcher_non_payable |= dispatcher_non_payable;
         Ok((trace, branch_count))
     }
 
@@ -173,11 +274,13 @@ impl VM {
 
         // the VM is at the function entry point, begin tracing
         let mut branch_count = 0;
+        let mut root_truncations = Vec::new();
         let trace = match self.recursive_map(
             &mut branch_count,
             &mut HashMap::new(),
             &mut DecoderProgress::default(),
             &timeout,
+            &mut root_truncations,
         )? {
             Some(trace) => trace,
             None => {
@@ -187,6 +290,8 @@ impl VM {
                     gas_used: self.gas_used,
                     operations: Vec::new(),
                     children: Vec::new(),
+                    truncations: root_truncations,
+                    dispatcher_non_payable: false,
                 }
             }
         };
@@ -199,6 +304,7 @@ impl VM {
         handled_jumps: &mut HashMap<JumpFrame, Vec<Stack>>,
         decoder_progress: &mut DecoderProgress,
         timeout_at: &Instant,
+        parent_truncations: &mut Vec<TraceTruncation>,
     ) -> Result<Option<VMTrace>> {
         let vm = self;
 
@@ -210,20 +316,28 @@ impl VM {
             gas_used: 0,
             operations: Vec::new(),
             children: Vec::new(),
+            truncations: Vec::new(),
+            dispatcher_non_payable: false,
         };
 
         // step through the bytecode until we find a JUMPI instruction
         while vm.bytecode.len() >= vm.instruction as usize {
-            // if we have reached the timeout, return None
+            // if we have reached the timeout, record truncation and return None
             if Instant::now() >= *timeout_at {
+                parent_truncations.push(TraceTruncation::Timeout { pc: vm.instruction });
                 return Ok(None);
             }
 
             // execute the next instruction. if the instruction panics, invalidate this path
+            let step_pc = vm.instruction;
             let state = match vm.step() {
                 Ok(state) => state,
                 Err(e) => {
                     warn!("executing branch failed during step: {:?}", e);
+                    parent_truncations.push(TraceTruncation::StepError {
+                        pc: step_pc,
+                        reason: e.to_string(),
+                    });
                     return Ok(None);
                 }
             };
@@ -246,6 +360,7 @@ impl VM {
 
                 let jump_taken =
                     last_instruction.inputs.get(1).map(|op| !op.is_zero()).unwrap_or(true);
+                let continuations = decoder_progress.continuations(vm);
 
                 // build hashable jump frame
                 let jump_frame = JumpFrame::new(
@@ -254,27 +369,48 @@ impl VM {
                     vm.stack.size(),
                     jump_taken,
                     last_instruction.input_operations.get(1),
+                    continuations,
                 );
 
                 // if the stack contains too many items, it's probably a loop
                 if stack_contains_too_many_items(&vm.stack) {
+                    parent_truncations.push(TraceTruncation::LoopCutoff {
+                        pc: jump_frame.pc,
+                        jumpdest: jump_frame.jumpdest,
+                        heuristic: "stack_contains_too_many_items",
+                    });
                     return Ok(None);
                 }
 
                 // if the stack has over 16 items of the same source, it's probably a loop
                 if stack_contains_too_many_of_the_same_item(&vm.stack) {
+                    parent_truncations.push(TraceTruncation::LoopCutoff {
+                        pc: jump_frame.pc,
+                        jumpdest: jump_frame.jumpdest,
+                        heuristic: "stack_contains_too_many_of_the_same_item",
+                    });
                     return Ok(None);
                 }
 
                 // if any item on the stack has a depth > 16, it's probably a loop (because of stack
                 // too deep)
                 if stack_item_source_depth_too_deep(&vm.stack) {
+                    parent_truncations.push(TraceTruncation::LoopCutoff {
+                        pc: jump_frame.pc,
+                        jumpdest: jump_frame.jumpdest,
+                        heuristic: "stack_item_source_depth_too_deep",
+                    });
                     return Ok(None);
                 }
 
                 // if the jump stack depth is less than the max stack depth of all previous matching
                 // jumps, it's probably a loop
                 if jump_stack_depth_less_than_max_stack_depth(&jump_frame, handled_jumps) {
+                    parent_truncations.push(TraceTruncation::LoopCutoff {
+                        pc: jump_frame.pc,
+                        jumpdest: jump_frame.jumpdest,
+                        heuristic: "jump_stack_depth_less_than_max_stack_depth",
+                    });
                     return Ok(None);
                 }
 
@@ -286,6 +422,11 @@ impl VM {
                     if historical_diffs_approximately_equal(&vm.stack, prior_contexts) ||
                         stack_position_shows_pattern(&vm.stack, prior_contexts)
                     {
+                        parent_truncations.push(TraceTruncation::LoopCutoff {
+                            pc: jump_frame.pc,
+                            jumpdest: jump_frame.jumpdest,
+                            heuristic: "decoder_progress_loop",
+                        });
                         return Ok(None);
                     }
                     prior_contexts.push(vm.stack.clone());
@@ -298,15 +439,17 @@ impl VM {
                             last_instruction.input_operations.get(1).map(|op| op.solidify());
                         // for every stack that we have encountered for this jump, perform some
                         // heuristic checks to determine if this might be a loop
-                        if historical_stacks.iter().any(|hist_stack| {
+                        let mut cutoff_heuristic: Option<&'static str> = None;
+                        let mut already_handled = false;
+                        for hist_stack in historical_stacks.iter() {
                             if let Some(jump_condition) = &jump_condition {
-
                                 // check if any historical stack is the same as the current stack
                                 if hist_stack == &vm.stack {
                                     trace!(
                                         "jump matches loop-detection heuristic: 'jump_path_already_handled'"
                                     );
-                                    return true
+                                    already_handled = true;
+                                    break;
                                 }
 
                                 // calculate the difference of the current stack and the historical stack
@@ -317,14 +460,16 @@ impl VM {
                                     trace!(
                                         "jump matches loop-detection heuristic: 'stack_diff_is_empty'"
                                     );
-                                    return true
+                                    already_handled = true;
+                                    break;
                                 }
 
                                 trace!("stack diff: [{}]", stack_diff.iter().map(|frame| format!("{}", frame.value)).collect::<Vec<String>>().join(", "));
 
                                 // check if the jump condition appears to be recursive
                                 if jump_condition_appears_recursive(&stack_diff, jump_condition) {
-                                    return true
+                                    cutoff_heuristic = Some("jump_condition_appears_recursive");
+                                    break;
                                 }
 
                                 // check for mutated memory accesses in the jump condition
@@ -332,26 +477,38 @@ impl VM {
                                     &stack_diff,
                                     jump_condition,
                                 ) {
-                                    return true
+                                    cutoff_heuristic =
+                                        Some("jump_condition_contains_mutated_memory_access");
+                                    break;
                                 }
 
-                                // check for mutated memory accesses in the jump condition
+                                // check for mutated storage accesses in the jump condition
                                 if jump_condition_contains_mutated_storage_access(
                                     &stack_diff,
                                     jump_condition,
                                 ) {
-                                    return true
+                                    cutoff_heuristic =
+                                        Some("jump_condition_contains_mutated_storage_access");
+                                    break;
                                 }
-
                             }
-                            false
-                        }) {
+                        }
+
+                        if already_handled || cutoff_heuristic.is_some() {
                             trace!("jump terminated.");
                             trace!(
                                 "adding historical stack {} to jump frame {:?}",
                                 &format!("{:#016x?}", vm.stack.hash()),
                                 jump_frame
                             );
+
+                            if let Some(heuristic) = cutoff_heuristic {
+                                parent_truncations.push(TraceTruncation::LoopCutoff {
+                                    pc: jump_frame.pc,
+                                    jumpdest: jump_frame.jumpdest,
+                                    heuristic,
+                                });
+                            }
 
                             // this key exists, but the stack is different, so the jump is new
                             historical_stacks.push(vm.stack.clone());
@@ -368,6 +525,12 @@ impl VM {
                                 jump_frame
                             );
 
+                            parent_truncations.push(TraceTruncation::LoopCutoff {
+                                pc: jump_frame.pc,
+                                jumpdest: jump_frame.jumpdest,
+                                heuristic: "stack_position_shows_pattern",
+                            });
+
                             // this key exists, but the stack is different, so the jump is new
                             historical_stacks.push(vm.stack.clone());
                             return Ok(None);
@@ -380,6 +543,12 @@ impl VM {
                                 &format!("{:#016x?}", vm.stack.hash()),
                                 jump_frame
                             );
+
+                            parent_truncations.push(TraceTruncation::LoopCutoff {
+                                pc: jump_frame.pc,
+                                jumpdest: jump_frame.jumpdest,
+                                heuristic: "historical_diffs_approximately_equal",
+                            });
 
                             // this key exists, but the stack is different, so the jump is new
                             historical_stacks.push(vm.stack.clone());
@@ -433,6 +602,7 @@ impl VM {
                         handled_jumps,
                         decoder_progress,
                         timeout_at,
+                        &mut vm_trace.truncations,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -448,6 +618,7 @@ impl VM {
                         handled_jumps,
                         decoder_progress,
                         timeout_at,
+                        &mut vm_trace.truncations,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -466,6 +637,7 @@ impl VM {
                         handled_jumps,
                         decoder_progress,
                         timeout_at,
+                        &mut vm_trace.truncations,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}
@@ -481,6 +653,7 @@ impl VM {
                         handled_jumps,
                         decoder_progress,
                         timeout_at,
+                        &mut vm_trace.truncations,
                     ) {
                         Ok(Some(child_trace)) => vm_trace.children.push(child_trace),
                         Ok(None) => {}

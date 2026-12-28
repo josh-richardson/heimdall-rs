@@ -167,6 +167,7 @@ mod tests {
             gas_used: 0,
             operations: vec![state(instruction, opcode, vec![])],
             children: vec![],
+            ..Default::default()
         }
     }
 
@@ -180,6 +181,7 @@ mod tests {
                 vec![WrappedOpcode::new(opcodes::PUSH1, vec![U256::from(20).into()]), condition],
             )],
             children: vec![leaf(11, opcodes::STOP), taken],
+            ..Default::default()
         }
     }
 
@@ -192,6 +194,7 @@ mod tests {
             gas_used: 0,
             operations: vec![state(1, opcodes::JUMPI, vec![])],
             children: vec![bare_revert.clone(), bare_revert],
+            ..Default::default()
         };
         assert!(is_bare_reverting(&nested_reverts));
 
