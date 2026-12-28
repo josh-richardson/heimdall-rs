@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::{
     core::{
@@ -8,12 +8,6 @@ use crate::{
     interfaces::AnalyzedFunction,
     Error,
 };
-
-#[derive(Debug)]
-struct Assignment {
-    statement_idx: usize,
-    variable: String,
-}
 
 fn local_assignment(statement: &Statement) -> Option<&str> {
     let target = match statement {
@@ -32,11 +26,10 @@ fn statement_usages(statement: &Statement) -> HashSet<String> {
 
     match statement {
         Statement::Assign { target, value } | Statement::DeclareAssign { target, value, .. } => {
-            collect(target);
-            collect(value);
-            if let Expr::Identifier(name) = target {
-                usages.remove(name);
+            if !matches!(target, Expr::Identifier(_)) {
+                collect(target);
             }
+            collect(value);
         }
         Statement::If { condition } => collect(condition),
         Statement::IfElse { condition, then_body, else_body } => {
@@ -82,53 +75,56 @@ fn statement_usages(statement: &Statement) -> HashSet<String> {
     usages
 }
 
+fn eliminate_dead_variables_in_block(statements: &mut Vec<Statement>, live_out: &HashSet<String>) {
+    let mut live = live_out.clone();
+    let mut flat_depth = 0usize;
+
+    for idx in (0..statements.len()).rev() {
+        match &mut statements[idx] {
+            Statement::CloseBlock => {
+                flat_depth += 1;
+            }
+            Statement::If { condition } => {
+                flat_depth = flat_depth.saturating_sub(1);
+                condition.collect_identifiers(&mut live);
+            }
+            Statement::IfElse { condition, then_body, else_body } => {
+                eliminate_dead_variables_in_block(then_body, &live);
+                eliminate_dead_variables_in_block(else_body, &live);
+                condition.collect_identifiers(&mut live);
+                for nested in then_body.iter().chain(else_body.iter()) {
+                    live.extend(statement_usages(nested));
+                }
+            }
+            Statement::Noop | Statement::Else => {}
+            statement => {
+                if let Some(var) = local_assignment(statement) {
+                    let var = var.to_string();
+                    if !live.contains(&var) {
+                        *statement = Statement::Noop;
+                    } else {
+                        let rhs_usages = statement_usages(statement);
+                        if flat_depth == 0 {
+                            live.remove(&var);
+                        }
+                        live.extend(rhs_usages);
+                    }
+                } else {
+                    live.extend(statement_usages(statement));
+                }
+            }
+        }
+    }
+
+    statements.retain(|statement| !matches!(statement, Statement::Noop));
+}
+
 /// Eliminates local assignments that are overwritten or never subsequently referenced.
 pub(crate) fn eliminate_dead_variables(
     function: &mut AnalyzedFunction,
     _: &mut PostprocessorState,
 ) -> Result<(), Error> {
-    let assignments = function
-        .statements
-        .iter()
-        .enumerate()
-        .filter_map(|(statement_idx, statement)| {
-            local_assignment(statement)
-                .map(|variable| Assignment { statement_idx, variable: variable.to_string() })
-        })
-        .collect::<Vec<_>>();
-    let usages = function.statements.iter().map(statement_usages).collect::<Vec<_>>();
-
-    let mut assignments_by_variable: HashMap<&str, Vec<usize>> = HashMap::new();
-    for assignment in &assignments {
-        assignments_by_variable
-            .entry(&assignment.variable)
-            .or_default()
-            .push(assignment.statement_idx);
-    }
-
-    let mut dead = HashSet::new();
-    for assignment in &assignments {
-        let end = assignments_by_variable
-            .get(assignment.variable.as_str())
-            .and_then(|indices| indices.iter().find(|&&idx| idx > assignment.statement_idx))
-            .copied()
-            .unwrap_or(function.statements.len());
-        let used = usages[assignment.statement_idx + 1..end]
-            .iter()
-            .any(|names| names.contains(&assignment.variable));
-        if !used {
-            dead.insert(assignment.statement_idx);
-        }
-    }
-
-    function.statements = function
-        .statements
-        .drain(..)
-        .enumerate()
-        .filter_map(|(idx, statement)| {
-            (!dead.contains(&idx) && !matches!(statement, Statement::Noop)).then_some(statement)
-        })
-        .collect();
+    eliminate_dead_variables_in_block(&mut function.statements, &HashSet::new());
     Ok(())
 }
 
@@ -181,5 +177,35 @@ mod tests {
         ];
         eliminate_dead_variables(&mut function, &mut PostprocessorState::default()).unwrap();
         assert_eq!(function.statements.len(), 2);
+    }
+
+    #[test]
+    fn eliminates_cascading_dead_variables_and_nested_if_else_dead_code() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.statements = vec![
+            assignment("var_a", Expr::identifier("arg0")),
+            assignment("var_b", Expr::identifier("var_a")),
+            Statement::IfElse {
+                condition: Expr::identifier("cond"),
+                then_body: vec![
+                    assignment("var_dead", Expr::identifier("var_b")),
+                    assignment("var_live", Expr::Literal(U256::from(42))),
+                ],
+                else_body: Vec::new(),
+            },
+            Statement::Return(Expr::identifier("var_live")),
+        ];
+        eliminate_dead_variables(&mut function, &mut PostprocessorState::default()).unwrap();
+        assert_eq!(
+            function.statements,
+            vec![
+                Statement::IfElse {
+                    condition: Expr::identifier("cond"),
+                    then_body: vec![assignment("var_live", Expr::Literal(U256::from(42)))],
+                    else_body: Vec::new(),
+                },
+                Statement::Return(Expr::identifier("var_live")),
+            ]
+        );
     }
 }

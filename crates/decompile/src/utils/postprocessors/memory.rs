@@ -48,13 +48,23 @@ pub(crate) fn memory_postprocessor(
     statement: &mut Statement,
     state: &mut PostprocessorState,
 ) -> Result<(), Error> {
-    // Track conditional nesting depth so we don't record block-local variables.
+    // Track conditional nesting depth and lexical declaration scopes so branch-local variables
+    // do not leak into sibling or outer scopes.
     match statement {
-        Statement::If { .. } => state.conditional_depth += 1,
-        // The else arm remains inside the same lexical conditional. Only the closing marker
-        // exits the scope; otherwise aliases created in an else arm can leak past the branch.
+        Statement::If { .. } => {
+            state.conditional_depth += 1;
+            state.declared_memory_var_scopes.push(state.declared_memory_vars.clone());
+        }
+        Statement::Else => {
+            if let Some(parent_scope) = state.declared_memory_var_scopes.last() {
+                state.declared_memory_vars = parent_scope.clone();
+            }
+        }
         Statement::CloseBlock => {
             state.conditional_depth = state.conditional_depth.saturating_sub(1);
+            if let Some(parent_scope) = state.declared_memory_var_scopes.pop() {
+                state.declared_memory_vars = parent_scope;
+            }
         }
         _ => {}
     }
@@ -88,11 +98,13 @@ pub(crate) fn memory_postprocessor(
     }
     if let Some(ty) = infer_type(value, state) {
         state.memory_type_map.entry(var_name.clone()).or_insert_with(|| ty.clone());
-        *statement = Statement::DeclareAssign {
-            ty,
-            target: Expr::identifier(var_name),
-            value: value.clone(),
-        };
+        if state.declared_memory_vars.insert(var_name.clone()) {
+            *statement = Statement::DeclareAssign {
+                ty,
+                target: Expr::identifier(var_name),
+                value: value.clone(),
+            };
+        }
     }
 
     Ok(())
@@ -122,5 +134,32 @@ mod tests {
             state.memory_map.get(&Expr::index("memory", Expr::Literal(U256::from(32)))),
             Some(&Expr::identifier("var_a"))
         );
+    }
+
+    #[test]
+    fn emits_declare_assign_once_and_assign_on_reassignment() {
+        let slot = Expr::index("memory", Expr::Literal(U256::from(64)));
+        let mut first =
+            Statement::Assign { target: slot.clone(), value: Expr::Literal(U256::from(1)) };
+        let mut second =
+            Statement::Assign { target: slot.clone(), value: Expr::Literal(U256::from(2)) };
+        let mut if_stmt = Statement::If { condition: Expr::identifier("cond") };
+        let mut inner =
+            Statement::Assign { target: slot.clone(), value: Expr::Literal(U256::from(3)) };
+        let mut close = Statement::CloseBlock;
+
+        let mut state = PostprocessorState::default();
+        memory_postprocessor(&mut first, &mut state).unwrap();
+        memory_postprocessor(&mut second, &mut state).unwrap();
+        memory_postprocessor(&mut if_stmt, &mut state).unwrap();
+        memory_postprocessor(&mut inner, &mut state).unwrap();
+        memory_postprocessor(&mut close, &mut state).unwrap();
+
+        assert!(matches!(first, Statement::DeclareAssign { .. }));
+        assert_eq!(first.render(RenderTarget::Solidity), "uint256 var_a = 0x01;");
+        assert!(matches!(second, Statement::Assign { .. }));
+        assert_eq!(second.render(RenderTarget::Solidity), "var_a = 0x02;");
+        assert!(matches!(inner, Statement::Assign { .. }));
+        assert_eq!(inner.render(RenderTarget::Solidity), "var_a = 0x03;");
     }
 }

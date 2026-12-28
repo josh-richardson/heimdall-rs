@@ -18,7 +18,7 @@ pub struct AnnotatedContractResponse {
 }
 
 /// The default model to use for OpenRouter completions.
-pub const DEFAULT_MODEL: &str = "openai/gpt-4o-mini";
+pub const DEFAULT_MODEL: &str = "openai/gpt-4.1-mini";
 
 /// The OpenRouter API base URL.
 const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
@@ -33,7 +33,7 @@ const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
 ///
 /// let prompt = "what is love?";
 /// let api_key = "your-openrouter-api-key";
-/// let model = "openai/gpt-4o-mini";
+/// let model = "openai/gpt-4.1-mini";
 /// // complete_chat(prompt, api_key, model).await;
 /// ```
 pub async fn complete_chat(prompt: &str, api_key: &str, model: &str) -> Option<String> {
@@ -86,7 +86,7 @@ pub async fn complete_chat(prompt: &str, api_key: &str, model: &str) -> Option<S
 ///
 /// let prompt = "Annotate this contract";
 /// let api_key = "your-openrouter-api-key";
-/// let model = "openai/gpt-4o-mini";
+/// let model = "openai/gpt-4.1-mini";
 /// // complete_chat_structured::<AnnotatedContractResponse>(prompt, api_key, model, "annotated_contract").await;
 /// ```
 pub async fn complete_chat_structured<T: DeserializeOwned>(

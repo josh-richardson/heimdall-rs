@@ -95,6 +95,62 @@ fn is_calldata_length(expr: &Expr) -> bool {
     matches!(expr, Expr::Identifier(name) if name == "msg.data.length")
 }
 
+/// Matches `msg.data.length` as well as Solidity's `0x04 + (msg.data.length - 0x04)` idiom.
+fn is_calldata_end(expr: &Expr) -> bool {
+    if is_calldata_length(expr) {
+        return true;
+    }
+    if let Expr::Binary { op: BinaryOp::Add, lhs, rhs } = expr {
+        let matches_pair = |a: &Expr, b: &Expr| {
+            matches!(
+                (a, b),
+                (
+                    Expr::Literal(c1),
+                    Expr::Binary { op: BinaryOp::Sub, lhs: inner, rhs: sub_rhs }
+                ) if matches!(&**sub_rhs, Expr::Literal(c2) if c1 == c2 && *c1 == U256::from(4))
+                    && is_calldata_end(inner)
+            )
+        };
+        if matches_pair(lhs, rhs) || matches_pair(rhs, lhs) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Matches `calldata_end - offset` (including chained subtractions) and returns whether any
+/// subtracted offset carries ABI evidence (such as the 4-byte selector offset `0x04` or a
+/// `msg.data[...]` load).
+fn calldata_remaining(expr: &Expr) -> Option<bool> {
+    let Expr::Binary { op: BinaryOp::Sub, lhs, rhs } = expr else {
+        return None;
+    };
+    let rhs_evidence = calldata_offset(rhs)?;
+    if is_calldata_end(lhs) {
+        return Some(rhs_evidence);
+    }
+    calldata_remaining(lhs).map(|lhs_evidence| lhs_evidence || rhs_evidence)
+}
+
+/// Returns whether a revert reason is a compiler-generated Solidity 0.8 Panic check
+/// (0x11 = arithmetic overflow/underflow, 0x12 = division/modulo by zero, 0x32 = out-of-bounds
+/// array access, 0x41 = excessive memory allocation). Preserves `Panic(0x01)` (`assert`) and all
+/// other revert reasons.
+fn is_compiler_panic_reason(reason: Option<&Expr>) -> bool {
+    let Some(Expr::Call { callee, args }) = reason else { return false };
+    if callee != "Panic" {
+        return false;
+    }
+    matches!(
+        args.as_slice(),
+        [Expr::Literal(code)]
+            if *code == U256::from(0x11) ||
+                *code == U256::from(0x12) ||
+                *code == U256::from(0x32) ||
+                *code == U256::from(0x41)
+    )
+}
+
 fn is_argument(expr: &Expr) -> bool {
     matches!(expr, Expr::Identifier(name) if name.strip_prefix("arg").is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())) )
 }
@@ -123,18 +179,14 @@ fn is_calldata_validity_guard(condition: &Expr) -> bool {
     let Expr::Binary { op, lhs, rhs } = condition else { return false };
 
     match op {
-        // `msg.data.length - offset >= required`.
+        // `msg.data.length - offset >= required` or `0x04 + (msg.data.length - 0x04) - 0x04 >= N`.
         BinaryOp::Ge | BinaryOp::Gt => {
-            let Expr::Binary { op: BinaryOp::Sub, lhs: available, rhs: offset } = &**lhs else {
-                return false;
-            };
-            is_calldata_length(available) &&
-                calldata_offset(offset).is_some_and(|evidence| evidence) &&
+            calldata_remaining(lhs).is_some_and(|evidence| evidence) &&
                 calldata_offset(rhs).is_some()
         }
-        // `offset < msg.data.length`.
+        // `offset < msg.data.length` or `offset < 0x04 + (msg.data.length - 0x04)`.
         BinaryOp::Lt | BinaryOp::Le => {
-            is_calldata_length(rhs) && calldata_offset(lhs).is_some_and(|evidence| evidence)
+            is_calldata_end(rhs) && calldata_offset(lhs).is_some_and(|evidence| evidence)
         }
         _ => false,
     }
@@ -160,7 +212,8 @@ fn remove_calldata_validity_conjuncts(condition: Expr) -> Expr {
 fn push_require(output: &mut Vec<Statement>, condition: Expr, reason: Option<Expr>) {
     if is_trivial_guard(&condition) ||
         is_nonpayable_guard(&condition) ||
-        is_calldata_validity_guard(&condition)
+        is_calldata_validity_guard(&condition) ||
+        is_compiler_panic_reason(reason.as_ref())
     {
         return;
     }
@@ -216,10 +269,11 @@ fn simplify_block(block: Vec<Statement>) -> Vec<Statement> {
         let Statement::IfElse { mut condition, then_body, else_body } = statement else {
             let redundant_guard = matches!(
                 &statement,
-                Statement::Require { condition, .. }
+                Statement::Require { condition, reason }
                     if is_trivial_guard(condition) ||
                         is_nonpayable_guard(condition) ||
-                        is_calldata_validity_guard(condition)
+                        is_calldata_validity_guard(condition) ||
+                        is_compiler_panic_reason(reason.as_ref())
             );
             let redundant_transfer_check = matches!(
                 &statement,
@@ -250,6 +304,15 @@ fn simplify_block(block: Vec<Statement>) -> Vec<Statement> {
         // rewrites whose dominance assumptions are not valid for that incomplete trace.
         if matches!(condition, Expr::Bool(true) | Expr::Bool(false)) {
             output.push(Statement::IfElse { condition, then_body, else_body });
+            continue;
+        }
+
+        if matches!(&condition, Expr::Literal(value) if !value.is_zero()) && else_body.is_empty() {
+            let terminates = then_body.last().is_some_and(terminating);
+            output.extend(then_body);
+            if terminates {
+                break;
+            }
             continue;
         }
 
@@ -574,5 +637,97 @@ mod tests {
             "expected IfElse, got {:?}",
             function.statements[0]
         );
+    }
+
+    #[test]
+    fn strips_compiler_panic_guards_but_preserves_assert_and_user_reverts() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.statements = vec![
+            Statement::If { condition: Expr::identifier("overflow") },
+            Statement::Revert(Some(Expr::Call {
+                callee: "Panic".to_string(),
+                args: vec![Expr::Literal(U256::from(0x11))],
+            })),
+            Statement::Else,
+            Statement::CloseBlock,
+            Statement::Require {
+                condition: Expr::identifier("nonzero_divisor"),
+                reason: Some(Expr::Call {
+                    callee: "Panic".to_string(),
+                    args: vec![Expr::Literal(U256::from(0x12))],
+                }),
+            },
+            Statement::If { condition: Expr::identifier("assert_failed") },
+            Statement::Revert(Some(Expr::Call {
+                callee: "Panic".to_string(),
+                args: vec![Expr::Literal(U256::from(0x01))],
+            })),
+            Statement::Else,
+            Statement::CloseBlock,
+            Statement::If { condition: Expr::identifier("unauthorized") },
+            Statement::Revert(Some(Expr::StringLiteral("denied".to_string()))),
+            Statement::Else,
+            Statement::Return(Expr::Bool(true)),
+            Statement::CloseBlock,
+        ];
+        structure_control_flow(&mut function, &mut PostprocessorState::default()).unwrap();
+        let rendered: Vec<String> = function
+            .statements
+            .iter()
+            .map(|stmt| stmt.render(RenderTarget::Solidity))
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "require(!assert_failed, Panic(0x01));",
+                "require(!unauthorized, \"denied\");",
+                "return true;",
+            ]
+        );
+    }
+
+    #[test]
+    fn strips_verbose_calldata_bounds_checks() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        // 0x04 + (msg.data.length - 0x04) - 0x04 >= 0x40
+        let data_end = Expr::binary(
+            BinaryOp::Add,
+            Expr::Literal(U256::from(4)),
+            Expr::binary(
+                BinaryOp::Sub,
+                Expr::identifier("msg.data.length"),
+                Expr::Literal(U256::from(4)),
+            ),
+        );
+        let verbose_check = Expr::binary(
+            BinaryOp::Ge,
+            Expr::binary(BinaryOp::Sub, data_end, Expr::Literal(U256::from(4))),
+            Expr::Literal(U256::from(0x40)),
+        );
+        function.statements = vec![
+            Statement::Require { condition: verbose_check, reason: None },
+            Statement::Return(Expr::Bool(true)),
+        ];
+        structure_control_flow(&mut function, &mut PostprocessorState::default()).unwrap();
+        assert_eq!(function.statements, vec![Statement::Return(Expr::Bool(true))]);
+    }
+
+    #[test]
+    fn flattens_nonzero_literal_if_without_else() {
+        let emit_stmt = Statement::Emit {
+            event: "Approval".to_string(),
+            args: vec![Expr::identifier("msg.sender")],
+            indexed_args: 1,
+            comment: None,
+        };
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.statements = vec![
+            Statement::If { condition: Expr::Literal(U256::from(1)) },
+            emit_stmt.clone(),
+            Statement::CloseBlock,
+            Statement::Return(Expr::Bool(true)),
+        ];
+        structure_control_flow(&mut function, &mut PostprocessorState::default()).unwrap();
+        assert_eq!(function.statements, vec![emit_stmt, Statement::Return(Expr::Bool(true))]);
     }
 }

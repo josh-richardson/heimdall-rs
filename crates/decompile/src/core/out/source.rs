@@ -143,19 +143,26 @@ pub(crate) async fn build_source(
         source = source.replace(&declaration.unresolved_name, &declaration.name);
     });
 
-    // replace all storage variables w/ getters w/ their resolved names
-    functions
+    // replace all storage variables w/ getters (and deduplicated slot aliases) w/ their resolved names
+    let mut storage_renames: Vec<(String, String)> = functions
         .iter()
         .filter(|function| is_collapsible_getter(function, functions, storage_variables))
-        .for_each(|f| {
-            let getter_for_storage_variable = f.maybe_getter_for.as_ref().expect("impossible");
+        .map(|f| {
+            let getter_for_storage_variable =
+                f.maybe_getter_for.as_ref().expect("impossible").clone();
             let resolved_name = f
                 .resolved_function
                 .as_ref()
                 .map(|x| x.name.clone())
                 .unwrap_or_else(|| format!("unresolved_{}", f.selector));
-            source = source.replace(getter_for_storage_variable, &resolved_name);
-        });
+            (getter_for_storage_variable, resolved_name)
+        })
+        .collect();
+    storage_renames.extend(deduplicated_storage_aliases(storage_variables, functions));
+    storage_renames.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    for (old_name, new_name) in storage_renames {
+        source = replace_identifier(&source, &old_name, &new_name);
+    }
 
     // apply LLM postprocessing to the entire contract source
     if llm_postprocess {
@@ -353,14 +360,104 @@ fn get_constants(functions: &[AnalyzedFunction]) -> Vec<String> {
     output
 }
 
+fn is_scalar_storage_type(ty: &SolidityType) -> bool {
+    !matches!(ty.without_location(), SolidityType::Mapping { .. } | SolidityType::Array { .. })
+}
+
+fn is_compatible_scalar_alias(alias_ty: &SolidityType, canonical_ty: &SolidityType) -> bool {
+    let alias = alias_ty.without_location();
+    let canonical = canonical_ty.without_location();
+    if !is_scalar_storage_type(&alias) || !is_scalar_storage_type(&canonical) {
+        return false;
+    }
+    alias == canonical || matches!(alias, SolidityType::FixedBytes(32) | SolidityType::Unknown)
+}
+
+/// Maps redundant non-getter `store_*` variables to the resolved name of a unique collapsed
+/// public getter sharing the exact same physical storage slot and a compatible scalar type.
+fn deduplicated_storage_aliases(
+    storage_variables: &HashMap<String, StorageVariable>,
+    functions: &[AnalyzedFunction],
+) -> HashMap<String, String> {
+    let mut getters_by_slot: HashMap<&str, Vec<(&str, &SolidityType, String)>> = HashMap::new();
+    for (name, variable) in storage_variables {
+        let Some(slot) = variable.slot.as_deref().filter(|slot| *slot != "unknown") else {
+            continue;
+        };
+        if let Some(getter) = unique_getter(functions, storage_variables, name) {
+            let resolved_name = getter
+                .resolved_function
+                .as_ref()
+                .map(|x| x.name.clone())
+                .unwrap_or_else(|| format!("unresolved_{}", getter.selector));
+            getters_by_slot.entry(slot).or_default().push((name, &variable.typ, resolved_name));
+        }
+    }
+
+    let mut aliases = HashMap::new();
+    for (name, variable) in storage_variables {
+        if !name.starts_with("store_") ||
+            unique_getter(functions, storage_variables, name).is_some()
+        {
+            continue;
+        }
+        let Some(slot) = variable.slot.as_deref().filter(|slot| *slot != "unknown") else {
+            continue;
+        };
+        let Some(candidates) = getters_by_slot.get(slot) else {
+            continue;
+        };
+        if candidates.len() != 1 {
+            continue;
+        }
+        let (canonical_name, canonical_ty, resolved_name) = &candidates[0];
+        if *canonical_name != name.as_str() &&
+            is_compatible_scalar_alias(&variable.typ, canonical_ty)
+        {
+            aliases.insert(name.clone(), resolved_name.clone());
+        }
+    }
+    aliases
+}
+
+fn is_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn replace_identifier(source: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || from == to {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut result = String::with_capacity(source.len());
+    let mut cursor = 0;
+    while let Some(offset) = source[cursor..].find(from) {
+        let start = cursor + offset;
+        let end = start + from.len();
+        let left_ok = start == 0 || !is_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            result.push_str(&source[cursor..start]);
+            result.push_str(to);
+        } else {
+            result.push_str(&source[cursor..end]);
+        }
+        cursor = end;
+    }
+    result.push_str(&source[cursor..]);
+    result
+}
+
 /// Helper function which will write the storage variable declarations for the decompiled source
 /// code.
 fn get_storage_variables(
     storage_variables: &HashMap<String, StorageVariable>,
     functions: &[AnalyzedFunction],
 ) -> Vec<String> {
+    let aliases = deduplicated_storage_aliases(storage_variables, functions);
     let mut declarations = storage_variables
         .iter()
+        .filter(|(name, _)| !aliases.contains_key(*name))
         .map(|(name, variable)| {
             let typ = &variable.typ;
             let slot = variable.slot.as_deref().unwrap_or("unknown");
@@ -945,5 +1042,65 @@ mod tests {
                 "",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn deduplicates_compatible_scalar_store_alias_for_getter_slot() {
+        let mut getter = analyzed_function("8da5cb5b", None, AnalyzerType::Solidity);
+        getter.view = true;
+        getter.maybe_getter_for = Some("store_a".to_string());
+        getter.returns = Some(SolidityType::Address);
+
+        let mut writer = analyzed_function(
+            "f2fde38b",
+            Some(("transferOwnership", "transferOwnership(address)")),
+            AnalyzerType::Solidity,
+        );
+        writer.logic = vec!["store_f = arg0;".to_string()];
+
+        let variables = HashMap::from([
+            (
+                "store_a".to_string(),
+                StorageVariable { typ: SolidityType::Address, slot: Some("0x00".to_string()) },
+            ),
+            (
+                "store_f".to_string(),
+                StorageVariable {
+                    typ: SolidityType::FixedBytes(32),
+                    slot: Some("0x00".to_string()),
+                },
+            ),
+            (
+                "store_packed".to_string(),
+                StorageVariable { typ: SolidityType::Bool, slot: Some("0x00".to_string()) },
+            ),
+        ]);
+
+        let functions = vec![getter, writer];
+        let declarations = get_storage_variables(&variables, &functions);
+        assert_eq!(
+            declarations,
+            vec![
+                "address public unresolved_8da5cb5b; // storage slot: 0x00",
+                "bool store_packed; // storage slot: 0x00",
+                "",
+            ]
+        );
+
+        let rendered = build_source(
+            &functions,
+            &HashMap::new(),
+            &HashMap::new(),
+            &JsonAbi::new(),
+            &variables,
+            false,
+            String::new(),
+            String::new(),
+        )
+        .await
+        .expect("failed to build source")
+        .expect("source is empty");
+        assert!(rendered.contains("unresolved_8da5cb5b = arg0;"));
+        assert!(!rendered.contains("bytes32 store_f;"));
     }
 }

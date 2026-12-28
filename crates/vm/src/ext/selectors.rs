@@ -54,22 +54,32 @@ pub async fn get_resolved_selectors(
 }
 
 /// find all function selectors in the given EVM assembly.
-// TODO: update get_resolved_selectors logic to support vyper, huff
 pub fn find_function_selectors(evm: &VM, assembly: &str) -> HashMap<String, u128> {
     let mut function_selectors = HashMap::new();
     let mut handled_selectors = HashSet::new();
 
-    // search through assembly for PUSHN (where N <= 4) instructions, optimistically assuming that
-    // they are function selectors
-    let assembly: Vec<String> = assembly.split('\n').map(|line| line.trim().to_string()).collect();
-    for line in assembly.iter() {
-        let instruction_args: Vec<String> = line.split(' ').map(|arg| arg.to_string()).collect();
+    // search through assembly for PUSHN (where 1 <= N <= 4) instructions, optimistically assuming
+    // that they are function selectors
+    for line in assembly.lines() {
+        let instruction_args: Vec<&str> = line.split_whitespace().collect();
 
-        if instruction_args.len() >= 2 {
-            let instruction = instruction_args[1].clone();
+        if instruction_args.len() >= 3 {
+            let instruction = instruction_args[1];
 
-            if &instruction == "PUSH4" {
-                let function_selector = instruction_args[2].clone();
+            if matches!(instruction, "PUSH1" | "PUSH2" | "PUSH3" | "PUSH4") {
+                let raw_selector = instruction_args[2]
+                    .strip_prefix("0x")
+                    .or_else(|| instruction_args[2].strip_prefix("0X"))
+                    .unwrap_or(instruction_args[2]);
+
+                if raw_selector.is_empty() ||
+                    raw_selector.len() > 8 ||
+                    !raw_selector.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+
+                let function_selector = format!("{:0>8}", raw_selector.to_ascii_lowercase());
 
                 // check if this function selector has already been handled
                 if handled_selectors.contains(&function_selector) {
@@ -108,8 +118,32 @@ pub fn find_function_selectors(evm: &VM, assembly: &str) -> HashMap<String, u128
     function_selectors
 }
 
+/// Checks whether `reduced_selector` appears as a whole operand on either side of `op`
+/// in `condition` (e.g. `0x1234 == ...` or `... == 0x1234`).
+fn matches_selector_op(condition: &str, reduced_selector: &str, op: &str) -> bool {
+    let is_boundary =
+        |b: Option<u8>| !matches!(b, Some(c) if c.is_ascii_alphanumeric() || c == b'_');
+
+    let lhs = format!("{reduced_selector}{op}");
+    for (idx, _) in condition.match_indices(&lhs) {
+        let prev = idx.checked_sub(1).map(|i| condition.as_bytes()[i]);
+        if is_boundary(prev) {
+            return true;
+        }
+    }
+
+    let rhs = format!("{op}{reduced_selector}");
+    for (idx, _) in condition.match_indices(&rhs) {
+        let next = condition.as_bytes().get(idx + rhs.len()).copied();
+        if is_boundary(next) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// resolve a selector's function entry point from the EVM bytecode
-// TODO: update resolve_entry_point logic to support vyper
 pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
     let mut handled_jumps = HashSet::new();
 
@@ -128,25 +162,41 @@ pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
             Err(_) => break, // the call failed, so we can't resolve the selector
         };
 
-        // if the opcode is an JUMPI and it matched the selector, the next jumpi is the entry point
+        // if the opcode is a JUMPI and it matched the selector, return the function's entry point
         if call.last_instruction.opcode == 0x57 {
             let jump_condition = call.last_instruction.input_operations[1].solidify();
-            let jump_taken = call.last_instruction.inputs[1].try_into().unwrap_or(1);
+            let jump_taken = !call.last_instruction.inputs[1].is_zero();
 
-            if jump_condition.contains(&reduced_selector) &&
-                jump_condition.contains("msg.data[0]") &&
-                jump_condition.contains(" == ") &&
-                jump_taken == 1
-            {
-                return call.last_instruction.inputs[0].try_into().unwrap_or(0);
-            } else if jump_taken == 1 {
+            if jump_condition.contains("msg.data[0]") {
+                // Solidity `EQ` dispatch: jump is taken to the function body
+                if jump_taken &&
+                    !jump_condition.contains('!') &&
+                    matches_selector_op(&jump_condition, &reduced_selector, " == ")
+                {
+                    return call.last_instruction.inputs[0].try_into().unwrap_or(0);
+                }
+
+                // Vyper / Huff fallthrough dispatch (`ISZERO(EQ)`, `XOR`, `SUB`):
+                // jump is NOT taken when the selector matches, so execution falls through
+                // to the instruction immediately after JUMPI.
+                if !jump_taken &&
+                    ((jump_condition.contains('!') &&
+                        matches_selector_op(&jump_condition, &reduced_selector, " == ")) ||
+                        matches_selector_op(&jump_condition, &reduced_selector, " ^ ") ||
+                        matches_selector_op(&jump_condition, &reduced_selector, " - "))
+                {
+                    return call.last_instruction.instruction;
+                }
+            }
+
+            if jump_taken {
                 // if handled_jumps contains the jumpi, we have already handled this jump.
                 // loops aren't supported in the dispatcher, so we can just return 0
-                if handled_jumps.contains(&call.last_instruction.inputs[0].try_into().unwrap_or(0))
-                {
+                let target: u128 = call.last_instruction.inputs[0].try_into().unwrap_or(0);
+                if handled_jumps.contains(&target) {
                     return 0;
                 } else {
-                    handled_jumps.insert(call.last_instruction.inputs[0].try_into().unwrap_or(0));
+                    handled_jumps.insert(target);
                 }
             }
         }
@@ -203,4 +253,142 @@ where
     info!("resolved {} signatures from {} selectors", signatures.len(), selector_count);
     debug!("signature resolution took {:?}", start_time.elapsed());
     signatures
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::Address;
+    use heimdall_common::utils::strings::decode_hex;
+
+    use super::*;
+
+    fn new_selector_vm(bytecode_hex: &str) -> VM {
+        VM::new(
+            &decode_hex(bytecode_hex).expect("failed to decode bytecode"),
+            &[],
+            Address::ZERO,
+            Address::ZERO,
+            Address::ZERO,
+            0,
+            1_000_000,
+        )
+    }
+
+    #[test]
+    fn test_solidity_push4_eq_jumpi_dispatch() {
+        // 00: PUSH1 00; CALLDATALOAD; PUSH1 e0; SHR; DUP1; PUSH4 aabbccdd; EQ; PUSH1 11; JUMPI;
+        // 10: STOP; 11: JUMPDEST; STOP
+        let vm = new_selector_vm("0x60003560e01c8063aabbccdd14601157005b00");
+        let asm = "\
+            000000 PUSH1 00\n\
+            000002 CALLDATALOAD\n\
+            000003 PUSH1 e0\n\
+            000005 SHR\n\
+            000006 DUP1\n\
+            000007 PUSH4 aabbccdd\n\
+            00000c EQ\n\
+            00000d PUSH1 11\n\
+            00000f JUMPI\n\
+            000010 STOP\n\
+            000011 JUMPDEST\n\
+            000012 STOP";
+
+        let selectors = find_function_selectors(&vm, asm);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors.get("aabbccdd"), Some(&0x11));
+    }
+
+    #[test]
+    fn test_leading_zero_push2_selector_dispatch() {
+        // 00: PUSH1 00; CALLDATALOAD; PUSH1 e0; SHR; DUP1; PUSH2 1234; EQ; PUSH1 0f; JUMPI;
+        // 0e: STOP; 0f: JUMPDEST; STOP
+        let vm = new_selector_vm("0x60003560e01c8061123414600f57005b00");
+        let asm = "\
+            000000 PUSH1 00\n\
+            000002 CALLDATALOAD\n\
+            000003 PUSH1 e0\n\
+            000005 SHR\n\
+            000006 DUP1\n\
+            000007 PUSH2 1234\n\
+            00000a EQ\n\
+            00000b PUSH1 0f\n\
+            00000d JUMPI\n\
+            00000e STOP\n\
+            00000f JUMPDEST\n\
+            000010 STOP";
+
+        let selectors = find_function_selectors(&vm, asm);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors.get("00001234"), Some(&0x0f));
+    }
+
+    #[test]
+    fn test_vyper_xor_and_sub_fallthrough_dispatch() {
+        // Branch 1 (XOR 0x11223344): JUMPI at 0x0f -> fallthrough at 0x10, mismatch jumps to 0x11
+        // Branch 2 (SUB 0x55667788): JUMPI at 0x1b -> fallthrough at 0x1c, mismatch jumps to 0x1d
+        let vm = new_selector_vm(
+            "0x60003560e01c80631122334418601157005b80635566778803601d57005b00",
+        );
+        let asm = "\
+            000000 PUSH1 00\n\
+            000002 CALLDATALOAD\n\
+            000003 PUSH1 e0\n\
+            000005 SHR\n\
+            000006 DUP1\n\
+            000007 PUSH4 11223344\n\
+            00000c XOR\n\
+            00000d PUSH1 11\n\
+            00000f JUMPI\n\
+            000010 STOP\n\
+            000011 JUMPDEST\n\
+            000012 DUP1\n\
+            000013 PUSH4 55667788\n\
+            000018 SUB\n\
+            000019 PUSH1 1d\n\
+            00001b JUMPI\n\
+            00001c STOP\n\
+            00001d JUMPDEST\n\
+            00001e STOP";
+
+        let selectors = find_function_selectors(&vm, asm);
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors.get("11223344"), Some(&0x10));
+        assert_eq!(selectors.get("55667788"), Some(&0x1c));
+    }
+
+    #[test]
+    fn test_vyper_iszero_eq_fallthrough_dispatch() {
+        // Branch 1 (ISZERO(EQ(0xdeadbeef))): JUMPI at 0x10 -> fallthrough at 0x11
+        // Branch 2 (ISZERO(EQ(0x0000cafe))): JUMPI at 0x1b -> fallthrough at 0x1c
+        let vm = new_selector_vm(
+            "0x60003560e01c8063deadbeef1415601257005b8061cafe1415601d57005b00",
+        );
+        let asm = "\
+            000000 PUSH1 00\n\
+            000002 CALLDATALOAD\n\
+            000003 PUSH1 e0\n\
+            000005 SHR\n\
+            000006 DUP1\n\
+            000007 PUSH4 deadbeef\n\
+            00000c EQ\n\
+            00000d ISZERO\n\
+            00000e PUSH1 12\n\
+            000010 JUMPI\n\
+            000011 STOP\n\
+            000012 JUMPDEST\n\
+            000013 DUP1\n\
+            000014 PUSH2 cafe\n\
+            000017 EQ\n\
+            000018 ISZERO\n\
+            000019 PUSH1 1d\n\
+            00001b JUMPI\n\
+            00001c STOP\n\
+            00001d JUMPDEST\n\
+            00001e STOP";
+
+        let selectors = find_function_selectors(&vm, asm);
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors.get("deadbeef"), Some(&0x11));
+        assert_eq!(selectors.get("0000cafe"), Some(&0x1c));
+    }
 }

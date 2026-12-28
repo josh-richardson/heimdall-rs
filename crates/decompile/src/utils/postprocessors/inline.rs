@@ -69,13 +69,30 @@ fn usage_count(statement: &Statement, variable: &str) -> usize {
     count
 }
 
-/// Inlines pure local values used exactly once before their next assignment.
-pub(crate) fn inline_single_use_variables(
-    function: &mut AnalyzedFunction,
-    _: &mut PostprocessorState,
-) -> Result<(), Error> {
-    for assignment_idx in 0..function.statements.len() {
-        let Some((variable, value)) = assignment(&function.statements[assignment_idx]) else {
+fn statement_assigns(statement: &Statement, predicate: &impl Fn(&str) -> bool) -> bool {
+    match statement {
+        Statement::Assign { target: Expr::Identifier(name), .. } |
+        Statement::DeclareAssign { target: Expr::Identifier(name), .. } => predicate(name),
+        Statement::AssemblyAssign { target, .. } => predicate(target),
+        Statement::IfElse { then_body, else_body, .. } => {
+            then_body.iter().chain(else_body).any(|stmt| statement_assigns(stmt, predicate))
+        }
+        _ => false,
+    }
+}
+
+fn collect_statement_identifiers(statement: &Statement, identifiers: &mut HashSet<String>) {
+    let mut cloned = statement.clone();
+    cloned.visit_exprs_mut(&mut |expr| {
+        if let Expr::Identifier(name) = expr {
+            identifiers.insert(name.clone());
+        }
+    });
+}
+
+fn inline_block(statements: &mut [Statement], live_out: &HashSet<String>) {
+    for assignment_idx in 0..statements.len() {
+        let Some((variable, value)) = assignment(&statements[assignment_idx]) else {
             continue
         };
         let variable = variable.to_string();
@@ -89,19 +106,23 @@ pub(crate) fn inline_single_use_variables(
             continue
         }
 
-        let end = (assignment_idx + 1..function.statements.len())
+        let end = (assignment_idx + 1..statements.len())
             .find(|&idx| {
-                assignment(&function.statements[idx]).is_some_and(|(name, _)| name == variable)
+                assignment(&statements[idx]).is_some_and(|(name, _)| name == variable)
             })
-            .unwrap_or(function.statements.len());
-        // Substitution is only sound while every identifier captured by the value retains the
-        // value it had at the original assignment.
-        if function.statements[assignment_idx + 1..end].iter().any(|statement| {
-            assignment(statement).is_some_and(|(name, _)| identifiers.contains(name))
+            .unwrap_or(statements.len());
+        // Do not erase an assignment whose value may still be read after this block.
+        if end == statements.len() && live_out.contains(&variable) {
+            continue
+        }
+        // Substitution is only sound while neither the target (inside a nested branch) nor any
+        // identifier captured by the value is reassigned before the end of the live range.
+        if statements[assignment_idx + 1..end].iter().any(|statement| {
+            statement_assigns(statement, &|name| name == variable || identifiers.contains(name))
         }) {
             continue
         }
-        let uses = function.statements[assignment_idx + 1..end]
+        let uses = statements[assignment_idx + 1..end]
             .iter()
             .map(|statement| usage_count(statement, &variable))
             .sum::<usize>();
@@ -109,15 +130,37 @@ pub(crate) fn inline_single_use_variables(
             continue
         }
 
-        for statement in &mut function.statements[assignment_idx + 1..end] {
+        for statement in &mut statements[assignment_idx + 1..end] {
             statement.visit_exprs_mut(&mut |expr| {
                 if matches!(expr, Expr::Identifier(name) if name == &variable) {
                     *expr = value.clone();
                 }
             });
         }
-        function.statements[assignment_idx] = Statement::Noop;
+        statements[assignment_idx] = Statement::Noop;
     }
+
+    for idx in 0..statements.len() {
+        if !matches!(statements[idx], Statement::IfElse { .. }) {
+            continue;
+        }
+        let mut child_live_out = live_out.clone();
+        for trailing in &statements[idx + 1..] {
+            collect_statement_identifiers(trailing, &mut child_live_out);
+        }
+        if let Statement::IfElse { then_body, else_body, .. } = &mut statements[idx] {
+            inline_block(then_body, &child_live_out);
+            inline_block(else_body, &child_live_out);
+        }
+    }
+}
+
+/// Inlines pure local values used exactly once before their next assignment.
+pub(crate) fn inline_single_use_variables(
+    function: &mut AnalyzedFunction,
+    _: &mut PostprocessorState,
+) -> Result<(), Error> {
+    inline_block(&mut function.statements, &HashSet::new());
     Ok(())
 }
 
@@ -217,5 +260,43 @@ mod tests {
         ];
         inline_single_use_variables(&mut function, &mut PostprocessorState::default()).unwrap();
         assert!(!matches!(function.statements[0], Statement::Noop));
+    }
+
+    #[test]
+    fn inlines_inside_nested_if_else_without_clobbering_live_out() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.statements = vec![
+            Statement::IfElse {
+                condition: Expr::identifier("cond"),
+                then_body: vec![
+                    Statement::DeclareAssign {
+                        ty: SolidityType::Uint(256),
+                        target: Expr::identifier("var_a"),
+                        value: Expr::binary(
+                            crate::core::ir::BinaryOp::Add,
+                            Expr::identifier("arg0"),
+                            Expr::Literal(U256::from(1)),
+                        ),
+                    },
+                    Statement::Return(Expr::identifier("var_a")),
+                ],
+                else_body: vec![
+                    Statement::Assign {
+                        target: Expr::identifier("var_b"),
+                        value: Expr::Literal(U256::from(7)),
+                    },
+                    Statement::Expression(Expr::identifier("var_b")),
+                ],
+            },
+            Statement::Return(Expr::identifier("var_b")),
+        ];
+        inline_single_use_variables(&mut function, &mut PostprocessorState::default()).unwrap();
+        let Statement::IfElse { then_body, else_body, .. } = &function.statements[0] else {
+            panic!("expected IfElse");
+        };
+        assert!(matches!(then_body[0], Statement::Noop));
+        assert_eq!(then_body[1].render(RenderTarget::Solidity), "return arg0 + 0x01;");
+        // `var_b` is live after the IfElse, so its assignment in `else_body` must be kept.
+        assert!(!matches!(else_body[0], Statement::Noop));
     }
 }

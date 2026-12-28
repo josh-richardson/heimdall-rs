@@ -1,7 +1,6 @@
 use alloy::primitives::U256;
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use futures::future::BoxFuture;
-use heimdall_common::utils::strings::encode_hex_reduced;
 use heimdall_vm::core::vm::State;
 
 use crate::{
@@ -149,11 +148,12 @@ pub(crate) fn solidity_heuristic<'a>(
                 let size: usize = instruction.inputs[1].try_into().unwrap_or(0);
                 let revert_data = state.memory.read(offset, size);
 
-                // (1) if revert_data starts with 0x08c379a0, the folling is an error string
-                // abiencoded (2) if revert_data starts with 0x4e487b71, the
-                // following is a compiler panic (3) if revert_data starts with any
-                // other 4byte selector, it is a custom error and should
-                //     be resolved and added to the generated ABI
+                // (1) if revert_data starts with 0x08c379a0, the following is an error string
+                //     abi-encoded
+                // (2) if revert_data starts with 0x4e487b71, the following is a compiler
+                //     Panic(uint256)
+                // (3) if revert_data starts with any other 4-byte selector, it is a custom error
+                //     and should be resolved and added to the generated ABI
                 // (4) if revert_data is empty, it is an empty revert. Ex:
                 //       - if (true != false) { revert() };
                 //       - require(true != false)
@@ -166,23 +166,49 @@ pub(crate) fn solidity_heuristic<'a>(
                         None => "decoding error".to_string(),
                     };
                     Some(Expr::StringLiteral(revert_string))
-                } else if !revert_data.starts_with(&[0x4e, 0x48, 0x7b, 0x71]) {
+                } else if revert_data.starts_with(&[0x4e, 0x48, 0x7b, 0x71]) {
+                    let code = revert_data
+                        .get(4..36)
+                        .map(U256::from_be_slice)
+                        .unwrap_or(U256::ZERO);
+                    Some(Expr::Call {
+                        callee: "Panic".to_string(),
+                        args: vec![Expr::Literal(code)],
+                    })
+                } else {
                     match revert_data.get(0..4) {
                         Some(selector) => {
-                            function.errors.insert(U256::from_be_slice(selector));
-                            Some(Expr::Call {
-                                callee: format!(
-                                    "CustomError_{}",
-                                    encode_hex_reduced(U256::from_be_slice(selector))
-                                        .replacen("0x", "", 1)
-                                ),
-                                args: vec![],
-                            })
+                            let selector_u256 = U256::from_be_slice(selector);
+                            function.errors.insert(selector_u256);
+                            let padded = format!("{selector_u256:064x}");
+                            let short = &padded[padded.len() - 8..];
+
+                            let mut args = Vec::new();
+                            if size > 4 {
+                                let arg_count = ((size - 4) / 32).min(8);
+                                for i in 0..arg_count {
+                                    let mem_offset = offset.saturating_add(4 + i * 32);
+                                    let arg = if let Some(frame) =
+                                        function.memory.get(&U256::from(mem_offset))
+                                    {
+                                        Expr::from_opcode(&frame.operation)
+                                    } else {
+                                        let data_start = 4 + i * 32;
+                                        let data_end = data_start + 32;
+                                        let word = revert_data
+                                            .get(data_start..data_end)
+                                            .map(U256::from_be_slice)
+                                            .unwrap_or(U256::ZERO);
+                                        Expr::Literal(word)
+                                    };
+                                    args.push(arg);
+                                }
+                            }
+
+                            Some(Expr::Call { callee: format!("CustomError_{short}"), args })
                         }
                         None => None,
                     }
-                } else {
-                    return Ok(());
                 };
 
                 function.push_statement(Statement::Revert(reason));
@@ -201,4 +227,116 @@ pub(crate) fn solidity_heuristic<'a>(
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::analyze::AnalyzerType;
+    use heimdall_vm::core::{
+        memory::Memory,
+        opcodes::{self, WrappedInput, WrappedOpcode},
+        stack::Stack,
+        storage::Storage,
+        vm::Instruction,
+    };
+
+    fn make_analyzer_state() -> AnalyzerState {
+        AnalyzerState {
+            analyzer_type: AnalyzerType::Solidity,
+            skip_resolving: true,
+            memory_reads: vec![],
+        }
+    }
+
+    fn make_revert_state(offset: usize, data: &[u8]) -> State {
+        let mut memory = Memory::new();
+        memory.store(offset, data.len(), data);
+        State {
+            last_instruction: Instruction {
+                instruction: 0,
+                opcode: 0xfd,
+                inputs: vec![U256::from(offset), U256::from(data.len())],
+                outputs: vec![],
+                input_operations: vec![],
+                output_operations: vec![],
+            },
+            gas_used: 0,
+            gas_remaining: 0,
+            stack: Stack::new(),
+            memory,
+            storage: Storage::new(),
+            events: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_solidity_panic_code() {
+        let mut data = vec![0x4e, 0x48, 0x7b, 0x71];
+        data.extend_from_slice(&U256::from(0x11u8).to_be_bytes::<32>());
+
+        let mut function = AnalyzedFunction::new("12345678", false);
+        let state = make_revert_state(0x00, &data);
+        let mut analyzer_state = make_analyzer_state();
+
+        solidity_heuristic(&mut function, &state, &mut analyzer_state).await.unwrap();
+
+        assert_eq!(
+            function.statements,
+            vec![Statement::Revert(Some(Expr::Call {
+                callee: "Panic".to_string(),
+                args: vec![Expr::Literal(U256::from(0x11u8))],
+            }))]
+        );
+    }
+
+    #[tokio::test]
+    async fn pads_leading_zero_custom_error_selector() {
+        let data = [0x00, 0xab, 0xcd, 0xef];
+
+        let mut function = AnalyzedFunction::new("12345678", false);
+        let state = make_revert_state(0x00, &data);
+        let mut analyzer_state = make_analyzer_state();
+
+        solidity_heuristic(&mut function, &state, &mut analyzer_state).await.unwrap();
+
+        assert_eq!(
+            function.statements,
+            vec![Statement::Revert(Some(Expr::Call {
+                callee: "CustomError_00abcdef".to_string(),
+                args: vec![],
+            }))]
+        );
+        assert!(function.errors.contains(&U256::from(0x00abcdefu64)));
+    }
+
+    #[tokio::test]
+    async fn recovers_custom_error_argument_from_memory() {
+        let mut data = vec![0xde, 0xad, 0xbe, 0xef];
+        data.extend_from_slice(&U256::from(0x42u8).to_be_bytes::<32>());
+
+        let mut function = AnalyzedFunction::new("12345678", false);
+        // Simulate symbolic arg0 stored at revert offset + 4 (0x84).
+        let arg0_op = WrappedOpcode::new(
+            opcodes::CALLDATALOAD,
+            vec![WrappedInput::Raw(U256::from(4u8))],
+        );
+        function.memory.insert(
+            U256::from(0x84u8),
+            StorageFrame { operation: arg0_op, value: U256::from(0x42u8) },
+        );
+
+        let state = make_revert_state(0x80, &data);
+        let mut analyzer_state = make_analyzer_state();
+
+        solidity_heuristic(&mut function, &state, &mut analyzer_state).await.unwrap();
+
+        assert_eq!(
+            function.statements,
+            vec![Statement::Revert(Some(Expr::Call {
+                callee: "CustomError_deadbeef".to_string(),
+                args: vec![Expr::identifier("arg0")],
+            }))]
+        );
+    }
 }

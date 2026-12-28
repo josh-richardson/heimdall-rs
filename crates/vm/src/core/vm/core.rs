@@ -223,6 +223,12 @@ impl VM {
         U256::from_be_bytes(result)
     }
 
+    /// Returns true only when `frame` is a pure compile-time constant literal (`PUSH0..=PUSH32`).
+    #[inline]
+    fn is_constant_literal(frame: &StackFrame) -> bool {
+        (opcodes::PUSH0..=opcodes::PUSH32).contains(&frame.operation.opcode)
+    }
+
     /// Push with optimization for two operands
     pub(crate) fn push_with_optimization(
         &mut self,
@@ -231,10 +237,7 @@ impl VM {
         b: &StackFrame,
         operation: WrappedOpcode,
     ) {
-        let simplified_operation = if (opcodes::PUSH0..=opcodes::PUSH32)
-            .contains(&a.operation.opcode) &&
-            (opcodes::PUSH0..=opcodes::PUSH32).contains(&b.operation.opcode)
-        {
+        let simplified_operation = if Self::is_constant_literal(a) && Self::is_constant_literal(b) {
             WrappedOpcode::folded_literal(result, self.instruction.saturating_sub(1))
         } else {
             operation
@@ -251,7 +254,7 @@ impl VM {
         c: &StackFrame,
         operation: WrappedOpcode,
     ) {
-        if (opcodes::PUSH0..=opcodes::PUSH32).contains(&c.operation.opcode) {
+        if Self::is_constant_literal(c) {
             self.push_with_optimization(result, a, b, operation);
         } else {
             self.stack.push(result, operation);
@@ -265,12 +268,11 @@ impl VM {
         a: &StackFrame,
         operation: WrappedOpcode,
     ) {
-        let simplified_operation =
-            if (opcodes::PUSH0..=opcodes::PUSH32).contains(&a.operation.opcode) {
-                WrappedOpcode::folded_literal(result, self.instruction.saturating_sub(1))
-            } else {
-                operation
-            };
+        let simplified_operation = if Self::is_constant_literal(a) {
+            WrappedOpcode::folded_literal(result, self.instruction.saturating_sub(1))
+        } else {
+            operation
+        };
         self.stack.push(result, simplified_operation);
     }
 
@@ -282,10 +284,7 @@ impl VM {
         b: &StackFrame,
         operation: WrappedOpcode,
     ) {
-        let simplified_operation = if (opcodes::PUSH0..=opcodes::PUSH32)
-            .contains(&a.operation.opcode) &&
-            (opcodes::PUSH0..=opcodes::PUSH32).contains(&b.operation.opcode)
-        {
+        let simplified_operation = if Self::is_constant_literal(a) && Self::is_constant_literal(b) {
             WrappedOpcode::folded_literal(result.into_raw(), self.instruction.saturating_sub(1))
         } else {
             operation
@@ -1712,5 +1711,75 @@ mod tests {
         vm.execute().expect("execution failed!");
 
         assert_eq!(vm.stack.peek(0).value, U256::from(3));
+    }
+
+    #[test]
+    fn test_symbolic_arithmetic_never_folds_to_constant() {
+        // Bytecode snippets pushing a symbolic value onto the stack:
+        // - SLOAD(0):        PUSH1 0x00, SLOAD
+        // - CALLDATALOAD(0): PUSH1 0x00, CALLDATALOAD
+        // - CALLER:          CALLER
+        // - MLOAD(0):        PUSH1 0x00, MLOAD
+        let symbolic_sources = [
+            ("sload", "600054"),
+            ("calldataload", "600035"),
+            ("caller", "33"),
+            ("mload", "600051"),
+        ];
+
+        let binary_ops = [
+            opcodes::ADD,
+            opcodes::MUL,
+            opcodes::SUB,
+            opcodes::DIV,
+            opcodes::SDIV,
+            opcodes::MOD,
+            opcodes::SMOD,
+            opcodes::EXP,
+            opcodes::AND,
+            opcodes::OR,
+            opcodes::XOR,
+            opcodes::SHL,
+            opcodes::SHR,
+            opcodes::SAR,
+        ];
+
+        for (label, source_hex) in symbolic_sources {
+            for op in binary_ops {
+                // Constant on bottom, symbolic on top: PUSH1 0x02, <source>, <op>
+                let mut vm = new_test_vm(&format!("0x6002{source_hex}{op:02x}"));
+                vm.execute().expect("execution failed!");
+                let top_op = vm.stack.peek(0).operation.opcode;
+                assert_eq!(
+                    top_op, op,
+                    "{label} with op 0x{op:02x} (symbolic on top) folded to 0x{top_op:02x}"
+                );
+                assert!(
+                    !(opcodes::PUSH0..=opcodes::PUSH32).contains(&top_op),
+                    "{label} with op 0x{op:02x} leaked a PUSH constant"
+                );
+
+                // Symbolic on bottom, constant on top: <source>, PUSH1 0x02, <op>
+                let mut vm = new_test_vm(&format!("0x{source_hex}6002{op:02x}"));
+                vm.execute().expect("execution failed!");
+                let top_op = vm.stack.peek(0).operation.opcode;
+                assert_eq!(
+                    top_op, op,
+                    "{label} with op 0x{op:02x} (symbolic on bottom) folded to 0x{top_op:02x}"
+                );
+                assert!(
+                    !(opcodes::PUSH0..=opcodes::PUSH32).contains(&top_op),
+                    "{label} with op 0x{op:02x} leaked a PUSH constant"
+                );
+            }
+
+            // Unary ops: NOT (0x19), CLZ (0x1e)
+            for op in [opcodes::NOT, opcodes::CLZ] {
+                let mut vm = new_test_vm(&format!("0x{source_hex}{op:02x}"));
+                vm.execute().expect("execution failed!");
+                let top_op = vm.stack.peek(0).operation.opcode;
+                assert_eq!(top_op, op, "{label} with unary op 0x{op:02x} folded to 0x{top_op:02x}");
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ pub(crate) mod out;
 pub(crate) mod postprocess;
 pub(crate) mod resolve;
 pub(crate) mod types;
+pub(crate) mod verify;
 
 use alloy::primitives::Address;
 use alloy_dyn_abi::{DynSolType, DynSolValue};

@@ -1,4 +1,4 @@
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::time::Instant;
 
 use alloy::primitives::U256;
@@ -154,6 +154,23 @@ pub(crate) fn getter_type_matches(
     actual_inputs == expected_inputs && (output_matches || decimals)
 }
 
+fn optimize_structured_ir(
+    function: &mut AnalyzedFunction,
+    state: &mut PostprocessorState,
+) -> Result<(), Error> {
+    const MAX_ITERATIONS: usize = 4;
+    for _ in 0..MAX_ITERATIONS {
+        let before = function.statements.clone();
+        inline_single_use_variables(function, state)?;
+        eliminate_dead_variables(function, state)?;
+        finalize_function(function, state)?;
+        if function.statements == before {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn has_binary_literal(statements: &[Statement], op: BinaryOp, literal: U256) -> bool {
     find_expression(statements, |expr| {
         matches!(
@@ -184,6 +201,10 @@ pub(crate) struct PostprocessorState {
     pub variable_map: HashMap<Expr, Expr>,
     /// A mapping which holds inferred types for memory variables
     pub memory_type_map: HashMap<String, SolidityType>,
+    /// Memory variables already declared in the current lexical scope.
+    pub declared_memory_vars: HashSet<String>,
+    /// Parent declaration scopes used to isolate conditional branches.
+    pub declared_memory_var_scopes: Vec<HashSet<String>>,
     /// Canonical root slots and their generated source names.
     pub storage_roots: HashMap<Expr, String>,
     /// Type hints associated with canonical root slots.
@@ -249,7 +270,7 @@ impl PostprocessOrchestrator {
                 self.ir_function_passes.push(inline_single_use_variables);
                 self.ir_function_passes.push(eliminate_dead_variables);
                 self.ir_function_passes.push(structure_control_flow);
-                self.ir_function_passes.push(finalize_function);
+                self.ir_function_passes.push(optimize_structured_ir);
             }
             AnalyzerType::Yul => {}
             _ => {}
@@ -532,6 +553,66 @@ mod tests {
                 key: Box::new(SolidityType::Address),
                 value: Box::new(SolidityType::FixedBytes(32)),
             })
+        );
+    }
+
+    #[test]
+    fn fixpoint_cleans_cascading_dead_vars_and_nested_if_else() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.analyzer_type = AnalyzerType::Solidity;
+        function.statements = vec![
+            Statement::DeclareAssign {
+                ty: SolidityType::Uint(256),
+                target: Expr::identifier("var_a"),
+                value: Expr::binary(BinaryOp::Add, Expr::identifier("arg0"), Expr::Literal(U256::from(1))),
+            },
+            Statement::DeclareAssign {
+                ty: SolidityType::Uint(256),
+                target: Expr::identifier("var_b"),
+                value: Expr::binary(BinaryOp::Add, Expr::identifier("var_a"), Expr::Literal(U256::from(2))),
+            },
+            Statement::IfElse {
+                condition: Expr::identifier("cond"),
+                then_body: vec![
+                    Statement::DeclareAssign {
+                        ty: SolidityType::Uint(256),
+                        target: Expr::identifier("var_c"),
+                        value: Expr::binary(BinaryOp::Add, Expr::identifier("arg0"), Expr::Literal(U256::from(3))),
+                    },
+                    Statement::DeclareAssign {
+                        ty: SolidityType::Uint(256),
+                        target: Expr::identifier("var_d"),
+                        value: Expr::identifier("var_c"),
+                    },
+                    Statement::DeclareAssign {
+                        ty: SolidityType::Uint(256),
+                        target: Expr::identifier("var_dead"),
+                        value: Expr::Literal(U256::from(99)),
+                    },
+                    Statement::Return(Expr::identifier("var_d")),
+                ],
+                else_body: Vec::new(),
+            },
+            Statement::Return(Expr::Literal(U256::ZERO)),
+        ];
+
+        let mut state = PostprocessorState::default();
+        optimize_structured_ir(&mut function, &mut state).unwrap();
+
+        assert_eq!(
+            function.statements,
+            vec![
+                Statement::IfElse {
+                    condition: Expr::identifier("cond"),
+                    then_body: vec![Statement::Return(Expr::binary(
+                        BinaryOp::Add,
+                        Expr::identifier("arg0"),
+                        Expr::Literal(U256::from(3)),
+                    ))],
+                    else_body: Vec::new(),
+                },
+                Statement::Return(Expr::Literal(U256::ZERO)),
+            ]
         );
     }
 }
