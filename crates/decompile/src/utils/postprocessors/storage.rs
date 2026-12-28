@@ -1,4 +1,4 @@
-use alloy::primitives::U256;
+use alloy::primitives::{uint, U256};
 use heimdall_common::utils::strings::base26_encode;
 
 use crate::{
@@ -9,6 +9,40 @@ use crate::{
     },
     Error,
 };
+
+fn known_storage_slot(slot: U256) -> Option<(&'static str, Option<SolidityType>)> {
+    const ERC20_STORAGE: U256 =
+        uint!(0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00_U256);
+    const NONCES_STORAGE: U256 =
+        uint!(0x5ab42ced628888259c08ac98db1eb0cf702fc1501344311d8b100cd1bfe4bb00_U256);
+    const INITIALIZABLE_STORAGE: U256 =
+        uint!(0xf0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00_U256);
+    const OWNABLE_STORAGE: U256 =
+        uint!(0x9016d09d72d40fdae2fd8ceac6b6234c7706214fd39c1cd1e609a0528c199300_U256);
+    const PAUSABLE_STORAGE: U256 =
+        uint!(0xcd5ed15c6e187e77e9aee88184c21f4f2182ab5827cb3b7e07fbedcd63f03300_U256);
+    const ACCESS_CONTROL_STORAGE: U256 =
+        uint!(0x02dd7bc7dec4dceedda775e58dd541e08a116c6c53815c0bd028192f7b626800_U256);
+    const EIP1967_IMPLEMENTATION: U256 =
+        uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
+    const EIP1967_ADMIN: U256 =
+        uint!(0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103_U256);
+    const EIP1967_BEACON: U256 =
+        uint!(0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50_U256);
+
+    match slot {
+        ERC20_STORAGE => Some(("ERC20_STORAGE", None)),
+        NONCES_STORAGE => Some(("NONCES_STORAGE", None)),
+        INITIALIZABLE_STORAGE => Some(("INITIALIZABLE_STORAGE", None)),
+        OWNABLE_STORAGE => Some(("OWNABLE_STORAGE", Some(SolidityType::Address))),
+        PAUSABLE_STORAGE => Some(("PAUSABLE_STORAGE", Some(SolidityType::Bool))),
+        ACCESS_CONTROL_STORAGE => Some(("ACCESS_CONTROL_STORAGE", None)),
+        EIP1967_IMPLEMENTATION => Some(("EIP1967_IMPLEMENTATION", Some(SolidityType::Address))),
+        EIP1967_ADMIN => Some(("EIP1967_ADMIN", Some(SolidityType::Address))),
+        EIP1967_BEACON => Some(("EIP1967_BEACON", Some(SolidityType::Address))),
+        _ => None,
+    }
+}
 
 fn expression_type(expr: &Expr, state: &PostprocessorState) -> SolidityType {
     match expr {
@@ -163,16 +197,31 @@ pub(crate) fn storage_postprocessor(
         } else {
             naming_key(path)
         };
+        let known = match path.root() {
+            Expr::Literal(slot) => known_storage_slot(*slot),
+            _ => None,
+        };
         let root = state.storage_roots.get(&key).cloned().unwrap_or_else(|| {
-            let suffix = base26_encode(state.storage_roots.len() + 1);
-            let root = if is_collection(path) {
-                format!("storage_map_{suffix}")
+            let root = if let Some((name, _)) = &known {
+                (*name).to_string()
             } else {
-                format!("store_{suffix}")
+                let suffix = base26_encode(state.storage_roots.len() + 1);
+                if is_collection(path) {
+                    format!("storage_map_{suffix}")
+                } else {
+                    format!("store_{suffix}")
+                }
             };
             state.storage_roots.insert(key, root.clone());
             root
         });
+        if let Some((_, Some(known_ty))) = known {
+            if !is_collection(path) &&
+                matches!(state.storage_type_map.get(&root), None | Some(SolidityType::FixedBytes(32)))
+            {
+                state.storage_type_map.insert(root.clone(), known_ty);
+            }
+        }
         state.storage_root_slots.entry(root.clone()).or_insert_with(|| path.root().clone());
         let replacement = render_path(path, &root);
         observed_paths.push((root, (**path).clone()));
@@ -204,7 +253,10 @@ pub(crate) fn storage_postprocessor(
         _ => return Ok(()),
     };
     let Some(root) = replacement_root(target) else { return Ok(()) };
-    if !root.starts_with("store_") && !root.starts_with("storage_map_") {
+    if !root.starts_with("store_") &&
+        !root.starts_with("storage_map_") &&
+        !state.storage_root_slots.contains_key(&root)
+    {
         return Ok(())
     }
 
@@ -220,7 +272,14 @@ pub(crate) fn storage_postprocessor(
             state,
             hint.is_some(),
         );
-        state.storage_type_map.insert(root, ty);
+        let existing = state.storage_type_map.get(&root);
+        if hint.is_some() ||
+            ty != SolidityType::FixedBytes(32) ||
+            existing.is_none() ||
+            existing.is_some_and(|cur| cur == &SolidityType::FixedBytes(32))
+        {
+            state.storage_type_map.insert(root, ty);
+        }
     }
 
     Ok(())
@@ -305,5 +364,52 @@ mod tests {
         storage_postprocessor(&mut second, &mut state).unwrap();
         assert_eq!(first.render(RenderTarget::Solidity), "return storage_map_a[arg0];");
         assert_eq!(second.render(RenderTarget::Solidity), "return storage_map_a[arg1];");
+    }
+
+    #[test]
+    fn recognizes_erc7201_and_eip1967_known_storage_slots() {
+        let erc20_slot =
+            uint!(0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00_U256);
+        let initializable_slot =
+            uint!(0xf0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00_U256);
+        let impl_slot =
+            uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
+
+        let mut erc20_stmt = Statement::Return(Expr::StorageAccess(Box::new(
+            StoragePath::Mapping {
+                parent: Box::new(StoragePath::Slot {
+                    slot: Box::new(Expr::Literal(erc20_slot)),
+                }),
+                key: Box::new(Expr::identifier("arg0")),
+            },
+        )));
+        let mut init_stmt = Statement::Return(Expr::StorageAccess(Box::new(StoragePath::Slot {
+            slot: Box::new(Expr::Literal(initializable_slot)),
+        })));
+        let mut impl_stmt = Statement::Return(Expr::StorageAccess(Box::new(StoragePath::Slot {
+            slot: Box::new(Expr::Literal(impl_slot)),
+        })));
+
+        let mut state = PostprocessorState::default();
+        state.memory_type_map.insert("arg0".to_string(), SolidityType::Address);
+        storage_postprocessor(&mut erc20_stmt, &mut state).unwrap();
+        storage_postprocessor(&mut init_stmt, &mut state).unwrap();
+        storage_postprocessor(&mut impl_stmt, &mut state).unwrap();
+
+        assert_eq!(erc20_stmt.render(RenderTarget::Solidity), "return ERC20_STORAGE[arg0];");
+        assert_eq!(
+            state.storage_type_map.get("ERC20_STORAGE").map(ToString::to_string),
+            Some("mapping(address => bytes32)".to_string())
+        );
+        assert_eq!(init_stmt.render(RenderTarget::Solidity), "return INITIALIZABLE_STORAGE;");
+        assert_eq!(
+            state.storage_type_map.get("INITIALIZABLE_STORAGE"),
+            Some(&SolidityType::FixedBytes(32))
+        );
+        assert_eq!(impl_stmt.render(RenderTarget::Solidity), "return EIP1967_IMPLEMENTATION;");
+        assert_eq!(
+            state.storage_type_map.get("EIP1967_IMPLEMENTATION"),
+            Some(&SolidityType::Address)
+        );
     }
 }

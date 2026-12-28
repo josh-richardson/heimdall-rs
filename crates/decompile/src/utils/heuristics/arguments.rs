@@ -354,6 +354,16 @@ pub(crate) fn argument_heuristic<'a>(
                 {
                     function.returns = Some(SolidityType::Address);
                 }
+                // Single-word PUSH20 literal (e.g., Solidity `address immutable public`),
+                // excluding the 20-byte all-0xff bitmask.
+                else if size == 32 &&
+                    return_memory_operations.len() == 1 &&
+                    return_memory_operations[0].operation.opcode == opcodes::PUSH20 &&
+                    return_memory_operations[0].value !=
+                        (U256::from(1u8) << 160) - U256::from(1u8)
+                {
+                    function.returns = Some(SolidityType::Address);
+                }
                 // if the size of returndata is > 32, it must be a bytes or string return.
                 else if size > 32 {
                     // some hardcoded function selectors where the return type is known to be a
@@ -635,5 +645,45 @@ mod tests {
 
         let function = run_return_program(&bytecode).await;
         assert_eq!(function.returns, Some(SolidityType::Bytes.in_memory()));
+    }
+
+    #[tokio::test]
+    async fn infers_address_for_push20_immutable_but_not_all_ff_bitmask() {
+        // Non-bitmask PUSH20 literal (e.g. `address immutable public router`)
+        let mut addr_bytecode = vec![opcodes::PUSH20];
+        addr_bytecode.extend_from_slice(&[
+            0x7a, 0x25, 0x0d, 0x56, 0x30, 0xb4, 0xcf, 0x53, 0x97, 0x39, 0xdf, 0x2c, 0x5d, 0xac,
+            0xb4, 0xc6, 0x59, 0xf2, 0x48, 0x8d,
+        ]);
+        addr_bytecode.extend_from_slice(&[
+            opcodes::PUSH1,
+            0x80,
+            opcodes::MSTORE,
+            opcodes::PUSH1,
+            0x20,
+            opcodes::PUSH1,
+            0x80,
+            opcodes::RETURN,
+        ]);
+
+        let function = run_return_program(&addr_bytecode).await;
+        assert_eq!(function.returns, Some(SolidityType::Address));
+
+        // 20-byte all-0xff bitmask should NOT be inferred as `address`
+        let mut mask_bytecode = vec![opcodes::PUSH20];
+        mask_bytecode.extend_from_slice(&[0xff; 20]);
+        mask_bytecode.extend_from_slice(&[
+            opcodes::PUSH1,
+            0x80,
+            opcodes::MSTORE,
+            opcodes::PUSH1,
+            0x20,
+            opcodes::PUSH1,
+            0x80,
+            opcodes::RETURN,
+        ]);
+
+        let mask_function = run_return_program(&mask_bytecode).await;
+        assert_ne!(mask_function.returns, Some(SolidityType::Address));
     }
 }

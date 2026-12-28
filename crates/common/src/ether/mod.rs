@@ -3,6 +3,7 @@ pub mod calldata;
 pub mod compiler;
 pub mod etherscan;
 pub mod provider;
+pub mod proxy;
 pub mod rpc;
 pub mod signatures;
 pub mod tokenize;

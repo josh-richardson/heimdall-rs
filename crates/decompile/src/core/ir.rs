@@ -190,6 +190,7 @@ pub(crate) enum Expr {
     StorageAccess(Box<StoragePath>),
     Cast { ty: SolidityType, value: Box<Expr> },
     Call { callee: String, args: Vec<Expr> },
+    Tuple(Vec<Expr>),
 }
 
 impl Expr {
@@ -405,7 +406,7 @@ impl Expr {
                 }
             }
             Self::StorageAccess(path) => path.collect_identifiers(identifiers),
-            Self::Call { args, .. } => {
+            Self::Call { args, .. } | Self::Tuple(args) => {
                 for arg in args {
                     arg.collect_identifiers(identifiers);
                 }
@@ -442,7 +443,7 @@ impl Expr {
                 }
             }
             Self::StorageAccess(path) => path.visit_mut(visitor),
-            Self::Call { args, .. } => {
+            Self::Call { args, .. } | Self::Tuple(args) => {
                 for arg in args {
                     arg.visit_mut(visitor);
                 }
@@ -465,6 +466,7 @@ impl Expr {
             Self::StringLiteral(_) => true,
             Self::Unary { value, .. } | Self::Cast { value, .. } => value.is_duplicate_safe(),
             Self::Binary { lhs, rhs, .. } => lhs.is_duplicate_safe() && rhs.is_duplicate_safe(),
+            Self::Tuple(items) => items.iter().all(Self::is_duplicate_safe),
             Self::Raw(_) |
             Self::Index { .. } |
             Self::Slice { .. } |
@@ -565,6 +567,38 @@ impl Expr {
                             rhs: Box::new(rhs),
                         })
                     }
+                    (BinaryOp::Eq, Self::Literal(a), Self::Literal(b)) => Self::Bool(a == b),
+                    (BinaryOp::Ne, Self::Literal(a), Self::Literal(b)) => Self::Bool(a != b),
+                    (BinaryOp::Lt, Self::Literal(a), Self::Literal(b)) => Self::Bool(a < b),
+                    (BinaryOp::Le, Self::Literal(a), Self::Literal(b)) => Self::Bool(a <= b),
+                    (BinaryOp::Gt, Self::Literal(a), Self::Literal(b)) => Self::Bool(a > b),
+                    (BinaryOp::Ge, Self::Literal(a), Self::Literal(b)) => Self::Bool(a >= b),
+                    (BinaryOp::Sub, ..) if lhs == rhs && lhs.is_duplicate_safe() => {
+                        Self::Literal(U256::ZERO)
+                    }
+                    (BinaryOp::Sub, Self::Binary { op: BinaryOp::Add, lhs: a, rhs: b }, _)
+                        if **b == rhs && rhs.is_duplicate_safe() =>
+                    {
+                        a.as_ref().clone()
+                    }
+                    (BinaryOp::Sub, Self::Binary { op: BinaryOp::Add, lhs: a, rhs: b }, _)
+                        if **a == rhs && rhs.is_duplicate_safe() =>
+                    {
+                        b.as_ref().clone()
+                    }
+                    (BinaryOp::Div, _, Self::Literal(divisor))
+                        if *divisor > U256::from(1) &&
+                            (*divisor & (*divisor - U256::from(1))).is_zero() &&
+                            (8..=248).contains(&divisor.trailing_zeros()) &&
+                            divisor.trailing_zeros() % 8 == 0 =>
+                    {
+                        let shift = divisor.trailing_zeros();
+                        Self::Binary {
+                            op: BinaryOp::Shr,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(Self::Literal(U256::from(shift))),
+                        }
+                    }
                     (BinaryOp::Eq, ..) if lhs == rhs => Self::Bool(true),
                     _ => Self::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
                 }
@@ -590,6 +624,7 @@ impl Expr {
             Self::Call { callee, args } => {
                 Self::Call { callee, args: args.into_iter().map(Self::simplify).collect() }
             }
+            Self::Tuple(items) => Self::Tuple(items.into_iter().map(Self::simplify).collect()),
             value => value,
         }
     }
@@ -648,6 +683,9 @@ impl Expr {
                 "{callee}({})",
                 args.iter().map(Self::render).collect::<Vec<_>>().join(", ")
             ),
+            Self::Tuple(items) => {
+                format!("({})", items.iter().map(Self::render).collect::<Vec<_>>().join(", "))
+            }
         };
 
         let needs_parentheses = self.precedence() < parent_precedence ||
@@ -1157,5 +1195,81 @@ mod tests {
         let is_zero =
             WrappedOpcode::new(opcodes::ISZERO, vec![WrappedInput::Opcode(Arc::new(equality))]);
         assert_eq!(Expr::from_opcode(&is_zero).render(), "arg0 != 0x07");
+    }
+
+    #[test]
+    fn folds_constant_comparisons() {
+        let two = Expr::Literal(U256::from(2));
+        let five = Expr::Literal(U256::from(5));
+
+        assert_eq!(Expr::binary(BinaryOp::Eq, two.clone(), two.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Eq, two.clone(), five.clone()), Expr::Bool(false));
+        assert_eq!(Expr::binary(BinaryOp::Ne, two.clone(), five.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Ne, two.clone(), two.clone()), Expr::Bool(false));
+        assert_eq!(Expr::binary(BinaryOp::Lt, two.clone(), five.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Lt, five.clone(), two.clone()), Expr::Bool(false));
+        assert_eq!(Expr::binary(BinaryOp::Le, two.clone(), two.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Le, five.clone(), two.clone()), Expr::Bool(false));
+        assert_eq!(Expr::binary(BinaryOp::Gt, five.clone(), two.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Gt, two.clone(), five.clone()), Expr::Bool(false));
+        assert_eq!(Expr::binary(BinaryOp::Ge, five.clone(), five.clone()), Expr::Bool(true));
+        assert_eq!(Expr::binary(BinaryOp::Ge, two, five), Expr::Bool(false));
+    }
+
+    #[test]
+    fn cancels_additive_subtractions_and_self_subtraction() {
+        let x = Expr::identifier("x");
+        let y = Expr::identifier("y");
+
+        let right_cancel = Expr::binary(
+            BinaryOp::Sub,
+            Expr::binary(BinaryOp::Add, x.clone(), y.clone()),
+            y.clone(),
+        );
+        assert_eq!(right_cancel, x);
+
+        let left_cancel = Expr::binary(
+            BinaryOp::Sub,
+            Expr::binary(BinaryOp::Add, y.clone(), x.clone()),
+            y.clone(),
+        );
+        assert_eq!(left_cancel, x);
+
+        assert_eq!(Expr::binary(BinaryOp::Sub, x.clone(), x), Expr::Literal(U256::ZERO));
+
+        let effectful = Expr::Call { callee: "ext".to_string(), args: vec![] };
+        assert!(matches!(
+            Expr::binary(BinaryOp::Sub, effectful.clone(), effectful),
+            Expr::Binary { op: BinaryOp::Sub, .. }
+        ));
+    }
+
+    #[test]
+    fn normalizes_byte_aligned_power_of_two_division_to_shift() {
+        let divisor = U256::from(1) << 112;
+        let divided =
+            Expr::binary(BinaryOp::Div, Expr::identifier("store_g"), Expr::Literal(divisor));
+        assert_eq!(divided.render(), "store_g >> 0x70");
+
+        let non_byte_aligned =
+            Expr::binary(BinaryOp::Div, Expr::identifier("store_g"), Expr::Literal(U256::from(16)));
+        assert_eq!(non_byte_aligned.render(), "store_g / 0x10");
+
+        let non_power_of_two = Expr::binary(
+            BinaryOp::Div,
+            Expr::identifier("store_g"),
+            Expr::Literal(U256::from(300)),
+        );
+        assert_eq!(non_power_of_two.render(), "store_g / 0x012c");
+    }
+
+    #[test]
+    fn renders_tuple_expression() {
+        let tuple = Expr::Tuple(vec![
+            Expr::identifier("reserve0"),
+            Expr::identifier("reserve1"),
+            Expr::identifier("blockTimestampLast"),
+        ]);
+        assert_eq!(tuple.render(), "(reserve0, reserve1, blockTimestampLast)");
     }
 }

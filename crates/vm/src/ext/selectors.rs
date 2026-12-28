@@ -146,6 +146,7 @@ fn matches_selector_op(condition: &str, reduced_selector: &str, op: &str) -> boo
 /// resolve a selector's function entry point from the EVM bytecode
 pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
     let mut handled_jumps = HashSet::new();
+    let mut copied_selector_to_mem0 = false;
 
     // execute the EVM call to find the entry point for the given selector
     let selector_bytes = decode_hex(selector).expect("Failed to decode selector.");
@@ -162,12 +163,29 @@ pub fn resolve_entry_point(vm: &mut VM, selector: &str) -> u128 {
             Err(_) => break, // the call failed, so we can't resolve the selector
         };
 
+        // Vyper 0.2.x copies the 4-byte selector into memory[0..32] via
+        // CALLDATACOPY(destOffset <= 28, offset = 0, size >= 4) and then reads it with MLOAD(0).
+        if call.last_instruction.opcode == 0x37 {
+            let inputs = &call.last_instruction.inputs;
+            if inputs.get(1) == Some(&U256::ZERO) &&
+                inputs.first().is_some_and(|dest| *dest <= U256::from(28)) &&
+                inputs.get(2).is_some_and(|sz| *sz >= U256::from(4))
+            {
+                copied_selector_to_mem0 = true;
+            }
+        }
+
         // if the opcode is a JUMPI and it matched the selector, return the function's entry point
         if call.last_instruction.opcode == 0x57 {
             let jump_condition = call.last_instruction.input_operations[1].solidify();
             let jump_taken = !call.last_instruction.inputs[1].is_zero();
 
-            if jump_condition.contains("msg.data[0]") {
+            let has_selector_source = jump_condition.contains("msg.data[0]") ||
+                (copied_selector_to_mem0 &&
+                    (jump_condition.contains("memory[0]") ||
+                        jump_condition.contains("memory[0x00]")));
+
+            if has_selector_source {
                 // Solidity `EQ` dispatch: jump is taken to the function body
                 if jump_taken &&
                     !jump_condition.contains('!') &&
@@ -390,5 +408,34 @@ mod tests {
         assert_eq!(selectors.len(), 2);
         assert_eq!(selectors.get("deadbeef"), Some(&0x11));
         assert_eq!(selectors.get("0000cafe"), Some(&0x1c));
+    }
+
+    #[test]
+    fn test_vyper_0_2_memory_backed_selector_dispatch() {
+        // Vyper 0.2.x style dispatcher:
+        // 00: PUSH1 04; PUSH1 00; PUSH1 1c; CALLDATACOPY;
+        // 07: PUSH1 00; MLOAD; DUP1; PUSH4 aabbccdd; EQ; PUSH2 0016; JUMPI;
+        // 15: STOP; 16: JUMPDEST; STOP
+        let vm = new_selector_vm("0x60046000601c376000518063aabbccdd1461001657005b00");
+        let asm = "\
+            000000 PUSH1 04\n\
+            000002 PUSH1 00\n\
+            000004 PUSH1 1c\n\
+            000006 CALLDATACOPY\n\
+            000007 PUSH1 00\n\
+            000009 MLOAD\n\
+            00000a DUP1\n\
+            00000b PUSH4 aabbccdd\n\
+            000010 EQ\n\
+            000011 PUSH2 0016\n\
+            000014 JUMPI\n\
+            000015 STOP\n\
+            000016 JUMPDEST\n\
+            000017 STOP";
+
+        let selectors = find_function_selectors(&vm, asm);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors.get("aabbccdd"), Some(&0x16));
+        assert_eq!(resolve_entry_point(&mut vm.clone(), "aabbccdd"), 0x16);
     }
 }

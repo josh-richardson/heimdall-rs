@@ -1,3 +1,5 @@
+use alloy::primitives::U256;
+
 use crate::{
     core::{
         ir::{BinaryOp, Expr, Statement, UnaryOp},
@@ -7,6 +9,41 @@ use crate::{
     interfaces::AnalyzedFunction,
     Error,
 };
+
+fn split_tuple_components(inner: &str) -> Vec<&str> {
+    let mut components = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, byte) in inner.as_bytes().iter().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                components.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        components.push(tail);
+    }
+    components
+}
+
+fn tuple_component_type(ty: &SolidityType, index: usize) -> SolidityType {
+    let SolidityType::Custom(spec) = ty.without_location() else {
+        return SolidityType::Unknown;
+    };
+    let Some(inner) = spec.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return SolidityType::Unknown;
+    };
+    split_tuple_components(inner)
+        .get(index)
+        .map(|component| SolidityType::parse(component))
+        .unwrap_or(SolidityType::Unknown)
+}
 
 fn infer_type(expr: &Expr, state: &PostprocessorState) -> SolidityType {
     match expr {
@@ -45,6 +82,11 @@ fn infer_type(expr: &Expr, state: &PostprocessorState) -> SolidityType {
             let _ = base;
             SolidityType::Uint(256)
         }
+        Expr::Member { base, member } => member
+            .strip_prefix("component")
+            .and_then(|idx| idx.parse::<usize>().ok())
+            .map(|idx| tuple_component_type(&infer_type(base, state), idx))
+            .unwrap_or(SolidityType::Unknown),
         _ => SolidityType::Unknown,
     }
 }
@@ -71,6 +113,40 @@ pub(crate) fn type_cleanup_postprocessor(
     Ok(())
 }
 
+fn is_upper_96_bit_mask(expr: &Expr, target: &Expr) -> bool {
+    const UPPER_ADDRESS_MASK: U256 = U256::from_be_bytes([
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ]);
+    let Expr::Binary { op: BinaryOp::BitAnd, lhs, rhs } = expr else {
+        return false;
+    };
+    matches!(
+        (lhs.as_ref(), rhs.as_ref()),
+        (Expr::Literal(mask), t) | (t, Expr::Literal(mask))
+            if *mask == UPPER_ADDRESS_MASK && t == target
+    )
+}
+
+fn unwrap_packed_address_write(target: &Expr, value: Expr, state: &PostprocessorState) -> Expr {
+    if infer_type(target, state).without_location() != SolidityType::Address {
+        return value;
+    }
+    match value {
+        Expr::Binary { op: BinaryOp::BitOr, lhs, rhs } => {
+            if is_upper_96_bit_mask(&lhs, target) {
+                *rhs
+            } else if is_upper_96_bit_mask(&rhs, target) {
+                *lhs
+            } else {
+                Expr::Binary { op: BinaryOp::BitOr, lhs, rhs }
+            }
+        }
+        other => other,
+    }
+}
+
 /// Canonicalizes a fully transformed function immediately before source lowering.
 ///
 /// Function-wide transforms expose fresh simplification opportunities after the statement-local
@@ -93,6 +169,10 @@ pub(crate) fn finalize_function(
             match statement {
                 Statement::Noop => {}
                 Statement::Require { condition: Expr::Bool(true), .. } => {}
+                Statement::Assign { target, value } => {
+                    let value = unwrap_packed_address_write(&target, value, state);
+                    output.push(Statement::Assign { target, value });
+                }
                 Statement::IfElse { condition, then_body, else_body } => {
                     let then_body = finalize_block(then_body, state)?;
                     let else_body = finalize_block(else_body, state)?;
@@ -114,20 +194,43 @@ pub(crate) fn finalize_function(
     Ok(())
 }
 
+fn rewrite_tuple_returns(statements: &mut [Statement], arity: usize) {
+    for statement in statements {
+        match statement {
+            Statement::Return(Expr::Call { callee, args })
+                if callee == "abi.encodePacked" && args.len() == arity =>
+            {
+                *statement = Statement::Return(Expr::Tuple(std::mem::take(args)));
+            }
+            Statement::IfElse { then_body, else_body, .. } => {
+                rewrite_tuple_returns(then_body, arity);
+                rewrite_tuple_returns(else_body, arity);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Rewrites literal return values using the function's inferred return type.
 pub(crate) fn normalize_typed_returns(
     function: &mut AnalyzedFunction,
     _: &mut PostprocessorState,
 ) -> Result<(), Error> {
-    if function.returns.as_ref() != Some(&SolidityType::Bool) {
-        return Ok(())
-    }
-    for statement in &mut function.statements {
-        if let Statement::Return(Expr::Literal(value)) = statement {
-            if value.is_zero() || *value == alloy::primitives::U256::from(1) {
-                *statement = Statement::Return(Expr::Bool(!value.is_zero()));
+    match function.returns.as_ref() {
+        Some(SolidityType::Bool) => {
+            for statement in &mut function.statements {
+                if let Statement::Return(Expr::Literal(value)) = statement {
+                    if value.is_zero() || *value == U256::from(1) {
+                        *statement = Statement::Return(Expr::Bool(!value.is_zero()));
+                    }
+                }
             }
         }
+        Some(SolidityType::Custom(spec)) if spec.contains(", ") => {
+            let arity = spec.split(", ").count();
+            rewrite_tuple_returns(&mut function.statements, arity);
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -265,5 +368,107 @@ mod tests {
                 else_body: vec![Statement::Return(Expr::identifier("arg0"))],
             }]
         );
+    }
+
+    #[test]
+    fn rewrites_abi_encode_packed_returns_for_tuple_return_types() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.returns = Some(SolidityType::Custom("uint112, uint112, uint32".to_string()));
+        function.statements = vec![Statement::IfElse {
+            condition: Expr::identifier("flag"),
+            then_body: vec![Statement::Return(Expr::Call {
+                callee: "abi.encodePacked".to_string(),
+                args: vec![
+                    Expr::identifier("reserve0"),
+                    Expr::identifier("reserve1"),
+                    Expr::identifier("blockTimestampLast"),
+                ],
+            })],
+            else_body: vec![Statement::Return(Expr::Call {
+                callee: "abi.encodePacked".to_string(),
+                args: vec![Expr::identifier("only_one")],
+            })],
+        }];
+
+        normalize_typed_returns(&mut function, &mut PostprocessorState::default()).unwrap();
+
+        assert_eq!(
+            function.statements[0].render(RenderTarget::Solidity),
+            "if (flag) {\nreturn (reserve0, reserve1, blockTimestampLast);\n} else {\nreturn abi.encodePacked(only_one);\n}"
+        );
+    }
+
+    #[test]
+    fn infers_tuple_component_types_and_strips_redundant_type_guard() {
+        let mut function = AnalyzedFunction::new("00000000", false);
+        let component = Expr::Member {
+            base: Box::new(Expr::identifier("arg0")),
+            member: "component0".to_string(),
+        };
+        function.statements = vec![Statement::Require {
+            condition: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(component.clone()),
+                rhs: Box::new(Expr::Cast {
+                    ty: SolidityType::Address,
+                    value: Box::new(component.clone()),
+                }),
+            },
+            reason: None,
+        }];
+        let mut state = PostprocessorState::default();
+        state.memory_type_map.insert(
+            "arg0".to_string(),
+            SolidityType::parse("(address, uint256) memory"),
+        );
+
+        assert_eq!(infer_type(&component, &state), SolidityType::Address);
+
+        finalize_function(&mut function, &mut state).unwrap();
+        assert!(function.statements.is_empty());
+    }
+
+    #[test]
+    fn simplifies_packed_full_slot_address_writes() {
+        let mask = U256::from_str_radix(
+            "ffffffffffffffffffffffff0000000000000000000000000000000000000000",
+            16,
+        )
+        .unwrap();
+        let target = Expr::identifier("token0");
+        let mut function = AnalyzedFunction::new("00000000", false);
+        function.statements = vec![
+            Statement::Assign {
+                target: target.clone(),
+                value: Expr::Binary {
+                    op: BinaryOp::BitOr,
+                    lhs: Box::new(Expr::Binary {
+                        op: BinaryOp::BitAnd,
+                        lhs: Box::new(Expr::Literal(mask)),
+                        rhs: Box::new(target.clone()),
+                    }),
+                    rhs: Box::new(Expr::identifier("arg0")),
+                },
+            },
+            Statement::Assign {
+                target: target.clone(),
+                value: Expr::Binary {
+                    op: BinaryOp::BitOr,
+                    lhs: Box::new(Expr::identifier("arg1")),
+                    rhs: Box::new(Expr::Binary {
+                        op: BinaryOp::BitAnd,
+                        lhs: Box::new(target),
+                        rhs: Box::new(Expr::Literal(mask)),
+                    }),
+                },
+            },
+        ];
+        let mut state = PostprocessorState::default();
+        state.storage_type_map.insert("token0".to_string(), SolidityType::Address);
+
+        finalize_function(&mut function, &mut state).unwrap();
+
+        assert_eq!(function.statements[0].render(RenderTarget::Solidity), "token0 = arg0;");
+        assert_eq!(function.statements[1].render(RenderTarget::Solidity), "token0 = arg1;");
     }
 }

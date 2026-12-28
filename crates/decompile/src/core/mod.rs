@@ -241,6 +241,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
                         DynSolValue::String(s) => format!("\"{s}\""),
                         DynSolValue::Uint(x, _) => x.to_string(),
                         DynSolValue::Int(x, _) => x.to_string(),
+                        DynSolValue::Address(addr) => format!("{addr}"),
                         token => format!("0x{token:?}"),
                     })
                     .unwrap_or_else(|_| encode_hex(&x.returndata));

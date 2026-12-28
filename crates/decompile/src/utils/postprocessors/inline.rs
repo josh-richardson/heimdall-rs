@@ -40,6 +40,7 @@ fn is_pure_inline_candidate(expr: &Expr) -> bool {
         Expr::Call { callee, args } if matches!(callee.as_str(), "blockhash" | "keccak256") => {
             args.iter().all(is_pure_inline_candidate)
         }
+        Expr::Tuple(items) => items.iter().all(is_pure_inline_candidate),
         Expr::Raw(_) |
         Expr::Index { .. } |
         Expr::Slice { .. } |
